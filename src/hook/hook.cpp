@@ -153,40 +153,54 @@ void* TakeRelay(uintptr_t src) {
 //
 // We try 64 KiB-aligned candidates around the anchor, first linearly (+-4 MiB),
 // then geometrically out to +-1 GiB, so a relay/trampoline lands inside rel32
-// range of the target in practice. If everything nearby is occupied we fall
-// back to "anywhere": the trampoline always ends in a 14-byte absolute jump,
-// so its own position is irrelevant for correctness.
+// range of the target in practice. When `requireNear` is false and everything
+// nearby is occupied we fall back to "anywhere" (trampolines end in an
+// absolute 14-byte jump); when `requireNear` is true (5-byte rel32 relays), we
+// verify Rel32Fits and return nullptr rather than silently returning an out-of-range
+// page.
 // ---------------------------------------------------------------------------
-void* AllocNear(uintptr_t anchor, size_t size) {
+void* AllocNear(uintptr_t anchor, size_t size, bool requireNear = false) {
     const uintptr_t page = PageSize();
     size_t aligned = (size + (page - 1)) & ~(page - 1);
     if (aligned == 0) aligned = page;
+
+    auto tryCandidate = [&](uintptr_t c) -> void* {
+        if (c < kAllocGranularity) return nullptr;
+        void* p = VirtualAlloc(reinterpret_cast<void*>(c), aligned,
+                               MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        if (!p) return nullptr;
+        if (requireNear) {
+            int32_t rel = 0;
+            if (!Rel32Fits(anchor, reinterpret_cast<uintptr_t>(p), rel)) {
+                VirtualFree(p, 0, MEM_RELEASE);
+                return nullptr;
+            }
+        }
+        return p;
+    };
 
     // 1) linear scan within +-4 MiB (covers the common case: a free page right
     //    after the hooked module).
     for (unsigned step = 1; step <= 64; ++step) {
         const uintptr_t delta = static_cast<uintptr_t>(step) * kAllocGranularity;
-        const uintptr_t cands[2] = {anchor - delta, anchor + delta};
-        for (int k = 0; k < 2; ++k) {
-            const uintptr_t c = cands[k];
-            if (c < kAllocGranularity) continue;
-            if (void* p = VirtualAlloc(reinterpret_cast<void*>(c), aligned,
-                                       MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE))
-                return p;
+        if (anchor >= delta + kAllocGranularity) {
+            if (void* p = tryCandidate(anchor - delta)) return p;
+        }
+        if (anchor <= UINTPTR_MAX - delta) {
+            if (void* p = tryCandidate(anchor + delta)) return p;
         }
     }
     // 2) geometric scan out to +-1 GiB.
     for (uintptr_t delta = 8ull * 1024 * 1024; delta <= 0x40000000ull; delta <<= 1) {
-        const uintptr_t cands[2] = {anchor - delta, anchor + delta};
-        for (int k = 0; k < 2; ++k) {
-            const uintptr_t c = cands[k];
-            if (c < kAllocGranularity) continue;
-            if (void* p = VirtualAlloc(reinterpret_cast<void*>(c), aligned,
-                                       MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE))
-                return p;
+        if (anchor >= delta + kAllocGranularity) {
+            if (void* p = tryCandidate(anchor - delta)) return p;
+        }
+        if (anchor <= UINTPTR_MAX - delta) {
+            if (void* p = tryCandidate(anchor + delta)) return p;
         }
     }
-    // 3) anywhere (still safe: every jump we emit is absolute).
+    if (requireNear) return nullptr;
+    // 3) anywhere (still safe for trampolines: every jump inside is absolute).
     return VirtualAlloc(nullptr, aligned, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
 }
 
@@ -218,8 +232,9 @@ struct DecodeState {
 
 bool Have(const DecodeState& s, size_t n) { return s.pos + n <= s.maxLen; }
 
-// Immediate size for "imm16/32/64 depending on operand size" operands.
-size_t ImmZ(const DecodeState& s) { return s.opsize16 ? 2u : 4u; }
+// Immediate size for "imm16/32 depending on operand size" operands.
+// On x86-64 REX.W overrides the 66h operand-size prefix to 32-bit sign-extended imm32.
+size_t ImmZ(const DecodeState& s) { return (s.opsize16 && !s.rexW) ? 2u : 4u; }
 
 // Decode ModRM (+SIB +displacement). Returns bytes consumed or 0 on error.
 size_t DecodeModRM(DecodeState& s) {
@@ -277,6 +292,10 @@ bool Decode0FMap(DecodeState& s, bool vex) {
         case 0x0B:  // ud2: traps, nothing after it is reachable
             s.terminal = true;
             return true;
+        case 0xB9:  // ud1: ModRM-encoded trap
+        case 0xFF:  // ud0: ModRM-encoded trap
+            s.terminal = true;
+            return DecodeModRM(s) != 0;
         default:
             break;
     }
@@ -293,7 +312,19 @@ bool Decode0FMap(DecodeState& s, bool vex) {
         default:
             break;
     }
-    // Everything else in the 0F map is ModRM-only.
+    // Conservative whitelist of ModRM-only 0F opcodes; unassigned or non-ModRM-only
+    // opcodes (e.g. 0x04, 0x78 extrq imm8+imm8) return false so Install refuses safely.
+    const bool knownModRm =
+        (op2 <= 0x03) || (op2 == 0x0D) || (op2 >= 0x10 && op2 <= 0x1F) ||
+        (op2 >= 0x20 && op2 <= 0x23) || (op2 >= 0x28 && op2 <= 0x2F) ||
+        (op2 >= 0x40 && op2 <= 0x4F) || (op2 >= 0x50 && op2 <= 0x6F) ||
+        (op2 >= 0x74 && op2 <= 0x76) || (op2 >= 0x7C && op2 <= 0x7F) ||
+        (op2 >= 0x90 && op2 <= 0x9F) || op2 == 0xA3 || op2 == 0xA5 ||
+        op2 == 0xAB || op2 == 0xAD || op2 == 0xAE || op2 == 0xAF ||
+        (op2 >= 0xB0 && op2 <= 0xB8) || (op2 >= 0xBB && op2 <= 0xBF) ||
+        op2 == 0xC0 || op2 == 0xC1 || op2 == 0xC3 || op2 == 0xC7 ||
+        (op2 >= 0xD0 && op2 <= 0xFE);
+    if (!knownModRm) return false;
     return DecodeModRM(s) != 0;
 }
 
@@ -375,11 +406,13 @@ Decoded Decode(const uint8_t* code, size_t maxLen) {
         if (!Have(s, 1)) return out;
         const uint8_t op2 = code[s.pos];
         if (op2 == 0x38) {          // three-byte map 0F 38 xx: ModRM only
+            if (!Have(s, 2)) return out;
             s.pos += 2;
             if (!DecodeModRM(s)) return out;
             return done(true);
         }
         if (op2 == 0x3A) {          // three-byte map 0F 3A xx: ModRM + imm8
+            if (!Have(s, 2)) return out;
             s.pos += 2;
             if (!DecodeModRM(s)) return out;
             if (!SkipImm(s, 1)) return out;
@@ -699,6 +732,19 @@ bool BuildPatch(uintptr_t src, uintptr_t dest, size_t stolen, uint8_t* patch) {
     return true;
 }
 
+// Write code patch bytes: use an atomic 8-byte exchange when len <= 8 and [dst, dst+8)
+// stays within one 64-byte cache line (covers 5-byte E9 jumps cleanly without tearing).
+void CopyCodeBytes(void* dst, const uint8_t* src, size_t len) {
+    if (len <= 8 && (reinterpret_cast<uintptr_t>(dst) & 0x3Fu) <= (64u - 8u)) {
+        uint64_t val = 0;
+        std::memcpy(&val, dst, sizeof(val));
+        std::memcpy(&val, src, len);
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(dst), static_cast<LONG64>(val));
+    } else {
+        std::memcpy(dst, src, len);
+    }
+}
+
 // Core of WriteJump (assumes the lock is held by the caller).
 bool WriteJumpLocked(uintptr_t src, uintptr_t dest, size_t stolen, InstallResult& out) {
     if (src == 0 || dest == 0) {
@@ -714,24 +760,34 @@ bool WriteJumpLocked(uintptr_t src, uintptr_t dest, size_t stolen, InstallResult
                         reinterpret_cast<const uint8_t*>(src) + stolen);
 
     uintptr_t effectiveDest = dest;
+    void* allocatedRelay = nullptr;
     if (stolen < kAbsJumpLen) {
         int32_t rel = 0;
         if (!Rel32Fits(src, dest, rel)) {
             // Need a relay within +-2 GB of src that holds the absolute jump.
-            void* relay = AllocNear(src, PageSize());
-            if (relay == nullptr) {
-                out.reason = "WriteJump: no free page near target for a relay";
+            allocatedRelay = AllocNear(src, PageSize(), /*requireNear=*/true);
+            if (allocatedRelay == nullptr) {
+                out.reason = "WriteJump: no free page within +-2 GB of target for a relay";
                 return false;
             }
-            EmitAbsJump(static_cast<uint8_t*>(relay), dest);
-            FlushInstructionCache(GetCurrentProcess(), relay, kAbsJumpLen);
-            effectiveDest = reinterpret_cast<uintptr_t>(relay);
-            RememberRelay(src, relay);
+            EmitAbsJump(static_cast<uint8_t*>(allocatedRelay), dest);
+            FlushInstructionCache(GetCurrentProcess(), allocatedRelay, kAbsJumpLen);
+            DWORD ro = 0;
+            VirtualProtect(allocatedRelay, PageSize(), PAGE_EXECUTE_READ, &ro);
+            effectiveDest = reinterpret_cast<uintptr_t>(allocatedRelay);
         }
     }
 
+    auto cleanupRelay = [&]() {
+        if (allocatedRelay != nullptr) {
+            VirtualFree(allocatedRelay, 0, MEM_RELEASE);
+            allocatedRelay = nullptr;
+        }
+    };
+
     uint8_t patch[kMaxStolen];
     if (!BuildPatch(src, effectiveDest, stolen, patch)) {
+        cleanupRelay();
         out.reason = "WriteJump: cannot encode a jump for the given byte count";
         return false;
     }
@@ -739,10 +795,12 @@ bool WriteJumpLocked(uintptr_t src, uintptr_t dest, size_t stolen, InstallResult
     // Defensive: refuse if the prologue changed since we decoded it.
     uint8_t current[kMaxStolen] = {};
     if (SafeCopyBytes(reinterpret_cast<const void*>(src), current, stolen) != stolen) {
+        cleanupRelay();
         out.reason = "WriteJump: target bytes are no longer readable";
         return false;
     }
     if (memcmp(current, out.original.data(), stolen) != 0) {
+        cleanupRelay();
         out.reason = "WriteJump: target bytes changed during install (concurrent patch?)";
         return false;
     }
@@ -750,14 +808,16 @@ bool WriteJumpLocked(uintptr_t src, uintptr_t dest, size_t stolen, InstallResult
     DWORD oldProtect = 0;
     if (!VirtualProtect(reinterpret_cast<void*>(src), stolen, PAGE_EXECUTE_READWRITE,
                         &oldProtect)) {
+        cleanupRelay();
         out.reason = "WriteJump: VirtualProtect(RWX) failed, error " +
                      std::to_string(GetLastError());
         return false;
     }
-    memcpy(reinterpret_cast<void*>(src), patch, stolen);
+    CopyCodeBytes(reinterpret_cast<void*>(src), patch, stolen);
     FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(src), stolen);
     DWORD ignored = 0;
     VirtualProtect(reinterpret_cast<void*>(src), stolen, oldProtect, &ignored);
+    if (allocatedRelay != nullptr) RememberRelay(src, allocatedRelay);
     out.stolenBytes = stolen;
     out.ok = true;
     return true;
@@ -815,7 +875,9 @@ bool WriteJump(uintptr_t src, uintptr_t dest, size_t stolen, InstallResult& out)
 bool Install(void* target, void* detour, void** trampoline, InstallResult& result,
              std::string* whyNot) {
     result = InstallResult();
-    if (trampoline != nullptr) *trampoline = nullptr;
+    if (trampoline != nullptr) {
+        InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(trampoline), nullptr);
+    }
 
     auto fail = [&](const std::string& msg) -> bool {
         result.ok = false;
@@ -868,7 +930,8 @@ bool Install(void* target, void* detour, void** trampoline, InstallResult& resul
     if (!useAbsForm) {
         int32_t rel = 0;
         if (!Rel32Fits(reinterpret_cast<uintptr_t>(target), effectiveDest, rel)) {
-            relayMem = AllocNear(reinterpret_cast<uintptr_t>(target), PageSize());
+            relayMem = AllocNear(reinterpret_cast<uintptr_t>(target), PageSize(),
+                                 /*requireNear=*/true);
             if (relayMem == nullptr) {
                 VirtualFree(trampMem, 0, MEM_RELEASE);
                 Unlock();
@@ -897,13 +960,13 @@ bool Install(void* target, void* detour, void** trampoline, InstallResult& resul
     // ---- 5. publish the trampoline BEFORE the patch goes live --------------
     // The detour reads this pointer; if the prologue were patched first there would
     // be a window in which the game calls the detour while *trampoline is still null
-    // (the caller only stores it after Install returns). Publish early and clear it
-    // again on every failure path below.
-    *trampoline = trampMem;
+    // (the caller only stores it after Install returns). Publish atomically and
+    // clear it on every failure path below.
+    InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(trampoline), trampMem);
 
     // ---- 6. patch the prologue --------------------------------------------
     if (!WriteJumpLocked(reinterpret_cast<uintptr_t>(target), effectiveDest, stolen, result)) {
-        *trampoline = nullptr;
+        InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(trampoline), nullptr);
         VirtualFree(trampMem, 0, MEM_RELEASE);
         if (relayMem != nullptr) VirtualFree(relayMem, 0, MEM_RELEASE);
         Unlock();
@@ -923,12 +986,12 @@ bool Install(void* target, void* detour, void** trampoline, InstallResult& resul
         // leaving a patch behind without a registry entry.
         DWORD old = 0;
         if (VirtualProtect(target, stolen, PAGE_EXECUTE_READWRITE, &old)) {
-            memcpy(target, result.original.data(), stolen);
+            CopyCodeBytes(target, result.original.data(), stolen);
             FlushInstructionCache(GetCurrentProcess(), target, stolen);
             DWORD ignored = 0;
             VirtualProtect(target, stolen, old, &ignored);
         }
-        *trampoline = nullptr;
+        InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(trampoline), nullptr);
         VirtualFree(trampMem, 0, MEM_RELEASE);
         if (relayMem != nullptr) VirtualFree(relayMem, 0, MEM_RELEASE);
         Unlock();
@@ -974,7 +1037,7 @@ bool Remove(void* target, const InstallResult& installed) {
     bool restored = false;
     DWORD oldProtect = 0;
     if (VirtualProtect(target, stolen, PAGE_EXECUTE_READWRITE, &oldProtect)) {
-        memcpy(target, original, stolen);
+        CopyCodeBytes(target, original, stolen);
         FlushInstructionCache(GetCurrentProcess(), target, stolen);
         DWORD ignored = 0;
         VirtualProtect(target, stolen, oldProtect, &ignored);

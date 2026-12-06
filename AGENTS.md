@@ -80,7 +80,7 @@ run it on Windows, or let CI run it.
 
 ### What must stay green
 
-* `pnsim --selftest` — the guidance math (69 assertions). Pure, no Win32.
+* `pnsim --selftest` — the guidance math (89 assertions). Pure, no Win32.
 * `initest`, `memtest`, `hooktest`, `hwwatchtest`, `smoke` — Windows PE tests.
 * `tools/package_release.sh` must still produce a valid zip.
 
@@ -111,8 +111,8 @@ run it on Windows, or let CI run it.
 * **Never log from inside a detour.** Publish into fixed arrays / a detail ring and
   let `Tick()` drain it.
 * **Never trust a game pointer.** All reads go through `mem::Read*` / `IsReadable`
-  (VEH-guarded); hooks validate the target function's entry bytes at runtime and
-  refuse to install on a mismatch.
+  (kernel-mediated `ReadProcessMemory` / `WriteProcessMemory`); hooks validate
+  the target function's entry bytes at runtime and refuse to install on a mismatch.
 * Guidance maths belongs in `src/pn/msl_steer.h` (pure, header-only, `pnsim`-tested)
   — not in the detour.
 * Logging: `Info()` = startup/status (visible at the default `LogLevel=1`),

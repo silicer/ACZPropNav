@@ -65,9 +65,10 @@ if [ "${1:-}" = "debug" ]; then
 fi
 DEFS="-lkernel32 -luser32 -lpsapi -ladvapi32"
 
-red()   { printf '\033[31m%s\033[0m\n' "$*"; }
-green() { printf '\033[32m%s\033[0m\n' "$*"; }
-step()  { printf '\n\033[36m== %s\033[0m\n' "$*"; }
+red()    { printf '\033[31m%s\033[0m\n' "$*"; }
+green()  { printf '\033[32m%s\033[0m\n' "$*"; }
+yellow() { printf '\033[33m%s\033[0m\n' "$*"; }
+step()   { printf '\n\033[36m== %s\033[0m\n' "$*"; }
 
 mkdir -p "$BUILD/obj" "$BUILD/obj/tools" || exit 1
 
@@ -142,32 +143,31 @@ do_all() {
     fi
 
     step "offline tools"
-    # Each tool links only what it needs; missing sources are reported, not fatal.
     build_tool() { # build_tool <exe> <cpp list...>
         local out="$1"; shift
         local objs=""
         for src in "$@"; do
-            [ -f "$src" ] || { red "missing $src"; return 0; }
+            [ -f "$src" ] || { red "missing $src"; return 1; }
             local o
             if [[ "$src" == src/* ]]; then
-                o=$(compile "$src") || return 0
+                o=$(compile "$src") || return 1
             else
                 o="$BUILD/obj/tools/$(basename "${src%.cpp}").o"
                 mkdir -p "$(dirname "$o")"
-                $CXX $CXXFLAGS -c "$src" -o "$o" 2>&1 || { red "compile failed: $src"; return 0; }
+                $CXX $CXXFLAGS -c "$src" -o "$o" 2>&1 || { red "compile failed: $src"; return 1; }
             fi
             objs="$objs $o"
         done
         link_exe "$out" $objs
     }
 
-    build_tool "$BUILD/initest.exe"  tools/initest/main.cpp src/core/config.cpp src/core/log.cpp
-    build_tool "$BUILD/pnsim.exe"    tools/pnsim/main.cpp   src/pn/pn.cpp
-    build_tool "$BUILD/memtest.exe"  tools/memtest/main.cpp src/mem/mem.cpp src/mem/discovery.cpp src/core/log.cpp
-    build_tool "$BUILD/hooktest.exe" tools/hooktest/main.cpp src/hook/hook.cpp src/core/log.cpp
+    build_tool "$BUILD/initest.exe"  tools/initest/main.cpp src/core/config.cpp src/core/log.cpp || return 1
+    build_tool "$BUILD/pnsim.exe"    tools/pnsim/main.cpp   src/pn/pn.cpp || return 1
+    build_tool "$BUILD/memtest.exe"  tools/memtest/main.cpp src/mem/mem.cpp src/mem/discovery.cpp src/core/log.cpp || return 1
+    build_tool "$BUILD/hooktest.exe" tools/hooktest/main.cpp src/hook/hook.cpp src/core/log.cpp || return 1
     # Run B offline proof: hardware data breakpoints + the one-shot VEH continuation scheme.
-    build_tool "$BUILD/hwwatchtest.exe" tools/hwwatchtest/main.cpp
-    build_tool "$BUILD/smoke.exe"    tools/smoke/main.cpp
+    build_tool "$BUILD/hwwatchtest.exe" tools/hwwatchtest/main.cpp || return 1
+    build_tool "$BUILD/smoke.exe"    tools/smoke/main.cpp || return 1
 }
 
 # Can this host execute the Windows PE test binaries we just built?
@@ -185,10 +185,13 @@ can_run_pe() {
 do_native_tests() {
     local hostcxx=${HOSTCXX:-g++}
     command -v "$hostcxx" >/dev/null 2>&1 || { red "skip native tests (no $hostcxx)"; return 0; }
-    local rc=0
+    local rc=0 buildOut
     step "test: pnsim --selftest (native, guidance math)"
-    "$hostcxx" -std=c++17 -O2 -Isrc -o "$BUILD/pnsim_native" tools/pnsim/main.cpp src/pn/pn.cpp \
-        2>&1 | tail -5 || { red "native pnsim build failed"; return 1; }
+    if ! buildOut=$("$hostcxx" -std=c++17 -O2 -Isrc -o "$BUILD/pnsim_native" tools/pnsim/main.cpp src/pn/pn.cpp 2>&1); then
+        printf '%s\n' "$buildOut" | tail -20
+        red "native pnsim build failed"
+        return 1
+    fi
     "$BUILD/pnsim_native" --selftest || rc=1
     return $rc
 }
@@ -226,7 +229,11 @@ do_test() {
     local rc=0
     if can_run_pe; then
         for t in initest pnsim memtest hooktest hwwatchtest; do
-            [ -x "$BUILD/$t.exe" ] || { red "skip $t (not built)"; continue; }
+            if [ ! -x "$BUILD/$t.exe" ]; then
+                red "missing $BUILD/$t.exe"
+                rc=1
+                continue
+            fi
             step "test: $t"
             # memtest provokes faults on purpose; the trace makes a crash say which
             # call died. Set MEMTEST_TRACE=0 to silence it.
@@ -246,6 +253,9 @@ do_test() {
             cp -f ACZPropNav.ini "$BUILD/smoke_iso/" 2>/dev/null
             cp -f "$BUILD/smoke.exe" "$BUILD/smoke_iso/" 2>/dev/null
             "$BUILD/smoke.exe" "$(cd "$BUILD/smoke_iso" && pwd)" || rc=1
+        else
+            red "missing $BUILD/smoke.exe or $BUILD/ACZPropNav.dll"
+            rc=1
         fi
     else
         step "host cannot execute Windows PE binaries"

@@ -30,13 +30,47 @@ static void* g_slotVerQueryValueA = nullptr;
 // ---------------------------------------------------------------------------
 // Argument-transparent thunks for the remaining exports.
 //
-// The thunk only touches rax (caller-saved, never an argument register), so
-// rcx/rdx/r8/r9 and xmm0-3 -- and the caller's stack arguments and shadow
-// space -- reach the real function untouched. If the slot was never primed the
-// thunk returns 0 (FALSE) rather than jumping to null.
+// Fast path touches only %rax; if the slot is not yet primed, the cold path
+// saves volatile argument registers across AczResolveVersionByIndex and tail-jumps.
 // ---------------------------------------------------------------------------
-#define ACZ_VERSION_THUNK(sym, slot)                                                 \
-    extern "C" void* slot = nullptr;                                                 \
+extern "C" void* g_slotGetFileVersionInfoByHandle = nullptr;
+extern "C" void* g_slotGetFileVersionInfoExA = nullptr;
+extern "C" void* g_slotGetFileVersionInfoExW = nullptr;
+extern "C" void* g_slotGetFileVersionInfoSizeExA = nullptr;
+extern "C" void* g_slotGetFileVersionInfoSizeExW = nullptr;
+extern "C" void* g_slotVerFindFileA = nullptr;
+extern "C" void* g_slotVerFindFileW = nullptr;
+extern "C" void* g_slotVerInstallFileA = nullptr;
+extern "C" void* g_slotVerInstallFileW = nullptr;
+extern "C" void* g_slotVerLanguageNameA = nullptr;
+extern "C" void* g_slotVerLanguageNameW = nullptr;
+
+namespace {
+struct VersionThunkItem {
+    const char* name;
+    void* volatile* slot;
+};
+const VersionThunkItem kVersionThunks[11] = {
+    {"GetFileVersionInfoByHandle", &g_slotGetFileVersionInfoByHandle},
+    {"GetFileVersionInfoExA", &g_slotGetFileVersionInfoExA},
+    {"GetFileVersionInfoExW", &g_slotGetFileVersionInfoExW},
+    {"GetFileVersionInfoSizeExA", &g_slotGetFileVersionInfoSizeExA},
+    {"GetFileVersionInfoSizeExW", &g_slotGetFileVersionInfoSizeExW},
+    {"VerFindFileA", &g_slotVerFindFileA},
+    {"VerFindFileW", &g_slotVerFindFileW},
+    {"VerInstallFileA", &g_slotVerInstallFileA},
+    {"VerInstallFileW", &g_slotVerInstallFileW},
+    {"VerLanguageNameA", &g_slotVerLanguageNameA},
+    {"VerLanguageNameW", &g_slotVerLanguageNameW},
+};
+}  // namespace
+
+extern "C" __attribute__((used, noinline)) void* AczResolveVersionByIndex(unsigned int idx) {
+    if (idx >= sizeof(kVersionThunks) / sizeof(kVersionThunks[0])) return nullptr;
+    return aczproxy::ExportCached(kVersionThunks[idx].slot, 0, kVersionThunks[idx].name);
+}
+
+#define ACZ_VERSION_THUNK(sym, slot, idx)                                            \
     extern "C" __attribute__((naked, noinline)) void sym(void) {                     \
         __asm__ __volatile__(                                                        \
             "mov " #slot "(%rip), %rax\n\t"                                          \
@@ -44,21 +78,45 @@ static void* g_slotVerQueryValueA = nullptr;
             "je 1f\n\t"                                                              \
             "jmp *%rax\n\t"                                                          \
             "1:\n\t"                                                                 \
+            "sub $0x88, %rsp\n\t"                                                    \
+            "mov %rcx, 0x20(%rsp)\n\t"                                               \
+            "mov %rdx, 0x28(%rsp)\n\t"                                               \
+            "mov %r8,  0x30(%rsp)\n\t"                                               \
+            "mov %r9,  0x38(%rsp)\n\t"                                               \
+            "movdqu %xmm0, 0x40(%rsp)\n\t"                                           \
+            "movdqu %xmm1, 0x50(%rsp)\n\t"                                           \
+            "movdqu %xmm2, 0x60(%rsp)\n\t"                                           \
+            "movdqu %xmm3, 0x70(%rsp)\n\t"                                           \
+            "mov $" #idx ", %ecx\n\t"                                                \
+            "call AczResolveVersionByIndex\n\t"                                      \
+            "movdqu 0x40(%rsp), %xmm0\n\t"                                           \
+            "movdqu 0x50(%rsp), %xmm1\n\t"                                           \
+            "movdqu 0x60(%rsp), %xmm2\n\t"                                           \
+            "movdqu 0x70(%rsp), %xmm3\n\t"                                           \
+            "mov 0x20(%rsp), %rcx\n\t"                                               \
+            "mov 0x28(%rsp), %rdx\n\t"                                               \
+            "mov 0x30(%rsp), %r8\n\t"                                                \
+            "mov 0x38(%rsp), %r9\n\t"                                                \
+            "add $0x88, %rsp\n\t"                                                    \
+            "test %rax, %rax\n\t"                                                    \
+            "je 2f\n\t"                                                              \
+            "jmp *%rax\n\t"                                                          \
+            "2:\n\t"                                                                 \
             "xor %eax, %eax\n\t"                                                     \
             "ret\n\t");                                                              \
     }
 
-ACZ_VERSION_THUNK(VerFwd_GetFileVersionInfoByHandle, g_slotGetFileVersionInfoByHandle)
-ACZ_VERSION_THUNK(VerFwd_GetFileVersionInfoExA, g_slotGetFileVersionInfoExA)
-ACZ_VERSION_THUNK(VerFwd_GetFileVersionInfoExW, g_slotGetFileVersionInfoExW)
-ACZ_VERSION_THUNK(VerFwd_GetFileVersionInfoSizeExA, g_slotGetFileVersionInfoSizeExA)
-ACZ_VERSION_THUNK(VerFwd_GetFileVersionInfoSizeExW, g_slotGetFileVersionInfoSizeExW)
-ACZ_VERSION_THUNK(VerFwd_VerFindFileA, g_slotVerFindFileA)
-ACZ_VERSION_THUNK(VerFwd_VerFindFileW, g_slotVerFindFileW)
-ACZ_VERSION_THUNK(VerFwd_VerInstallFileA, g_slotVerInstallFileA)
-ACZ_VERSION_THUNK(VerFwd_VerInstallFileW, g_slotVerInstallFileW)
-ACZ_VERSION_THUNK(VerFwd_VerLanguageNameA, g_slotVerLanguageNameA)
-ACZ_VERSION_THUNK(VerFwd_VerLanguageNameW, g_slotVerLanguageNameW)
+ACZ_VERSION_THUNK(VerFwd_GetFileVersionInfoByHandle, g_slotGetFileVersionInfoByHandle, 0)
+ACZ_VERSION_THUNK(VerFwd_GetFileVersionInfoExA, g_slotGetFileVersionInfoExA, 1)
+ACZ_VERSION_THUNK(VerFwd_GetFileVersionInfoExW, g_slotGetFileVersionInfoExW, 2)
+ACZ_VERSION_THUNK(VerFwd_GetFileVersionInfoSizeExA, g_slotGetFileVersionInfoSizeExA, 3)
+ACZ_VERSION_THUNK(VerFwd_GetFileVersionInfoSizeExW, g_slotGetFileVersionInfoSizeExW, 4)
+ACZ_VERSION_THUNK(VerFwd_VerFindFileA, g_slotVerFindFileA, 5)
+ACZ_VERSION_THUNK(VerFwd_VerFindFileW, g_slotVerFindFileW, 6)
+ACZ_VERSION_THUNK(VerFwd_VerInstallFileA, g_slotVerInstallFileA, 7)
+ACZ_VERSION_THUNK(VerFwd_VerInstallFileW, g_slotVerInstallFileW, 8)
+ACZ_VERSION_THUNK(VerFwd_VerLanguageNameA, g_slotVerLanguageNameA, 9)
+ACZ_VERSION_THUNK(VerFwd_VerLanguageNameW, g_slotVerLanguageNameW, 10)
 
 // ---------------------------------------------------------------------------
 // Checked forwarders for the hot exports. Signatures intentionally match
@@ -123,26 +181,9 @@ extern "C" BOOL WINAPI VerQueryValueA(LPCVOID pBlock, LPCSTR lpSubBlock,
 // Prime every thunk slot from the real DLL (by export name -- all 17 exports
 // of VERSION.dll are named, so no ordinal lookups are needed here).
 static void PrimeVersionSlots() {
-    struct Item {
-        const char* name;
-        void* volatile* slot;
-    };
-    const Item items[] = {
-        {"GetFileVersionInfoByHandle", &g_slotGetFileVersionInfoByHandle},
-        {"GetFileVersionInfoExA", &g_slotGetFileVersionInfoExA},
-        {"GetFileVersionInfoExW", &g_slotGetFileVersionInfoExW},
-        {"GetFileVersionInfoSizeExA", &g_slotGetFileVersionInfoSizeExA},
-        {"GetFileVersionInfoSizeExW", &g_slotGetFileVersionInfoSizeExW},
-        {"VerFindFileA", &g_slotVerFindFileA},
-        {"VerFindFileW", &g_slotVerFindFileW},
-        {"VerInstallFileA", &g_slotVerInstallFileA},
-        {"VerInstallFileW", &g_slotVerInstallFileW},
-        {"VerLanguageNameA", &g_slotVerLanguageNameA},
-        {"VerLanguageNameW", &g_slotVerLanguageNameW},
-    };
-    for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); ++i) {
-        void* p = aczproxy::Export(0, items[i].name);
-        if (p != nullptr) InterlockedExchangePointer(items[i].slot, p);
+    for (size_t i = 0; i < sizeof(kVersionThunks) / sizeof(kVersionThunks[0]); ++i) {
+        void* p = aczproxy::Export(0, kVersionThunks[i].name);
+        if (p != nullptr) InterlockedExchangePointer(kVersionThunks[i].slot, p);
     }
 }
 

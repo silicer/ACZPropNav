@@ -534,15 +534,18 @@ void GenerateHypotheses(const ModelSig& sig, const ModelHits& mh, uint32_t befor
                 if (support.empty()) continue;
 
                 int raw[kPropCount];
-                for (int p = 0; p < kPropCount; ++p) raw[p] = -1;
+                bool has[kPropCount] = {};
+                for (int p = 0; p < kPropCount; ++p) raw[p] = 0;
                 raw[pa] = 0;
+                has[pa] = true;
                 raw[pb] = (sB - anchorSlot) * 4;
+                has[pb] = true;
 
                 // Extend with the remaining properties: pick the offset that the
                 // majority of the supporting rows agree on.
                 const int need = std::max(1, static_cast<int>((support.size() + 1) / 2));
-                for (size_t ci = 0; ci < sig.entries.size(); ++ci) {
-                    const int pc = static_cast<int>(sig.entries[ci].prop);
+                for (size_t ci2 = 0; ci2 < sig.entries.size(); ++ci2) {
+                    const int pc = static_cast<int>(sig.entries[ci2].prop);
                     if (pc == pa || pc == pb) continue;
                     int votesC[kMaxWindowSlots] = {};
                     for (size_t h : support) {
@@ -560,20 +563,23 @@ void GenerateHypotheses(const ModelSig& sig, const ModelHits& mh, uint32_t befor
                             bestS = s2;
                         }
                     }
-                    if (bestS >= 0 && bestC >= need) raw[pc] = (bestS - anchorSlot) * 4;
+                    if (bestS >= 0 && bestC >= need) {
+                        raw[pc] = (bestS - anchorSlot) * 4;
+                        has[pc] = true;
+                    }
                 }
 
                 // Normalise so that the lowest property of the hypothesis is at
                 // offset 0 (that address becomes the reported row address).
-                int minOff = 0;
+                int minOff = raw[pa];
                 for (int p = 0; p < kPropCount; ++p) {
-                    if (raw[p] >= 0 && raw[p] < minOff) minOff = raw[p];
+                    if (has[p] && raw[p] < minOff) minOff = raw[p];
                 }
                 int off[kPropCount];
                 int count = 0;
                 int maxOff = 0;
                 for (int p = 0; p < kPropCount; ++p) {
-                    off[p] = (raw[p] >= 0) ? raw[p] - minOff : -1;
+                    off[p] = has[p] ? (raw[p] - minOff) : -1;
                     if (off[p] >= 0) {
                         ++count;
                         if (off[p] > maxOff) maxOff = off[p];
@@ -753,7 +759,7 @@ std::vector<ParamRow> SelectCoherentTable(const std::vector<ParamRow>& in, uint3
 // ---------------------------------------------------------------------------
 
 // Checks `h`'s offsets against model `mb` at every row candidate of `mb`.
-// Returns true if at least one row matches on >= 2 overlapping properties.
+// Returns true if at least one row matches on >= 3 overlapping properties.
 bool ValidateAgainstModel(Hyp& h, const ModelSig& mb, const ModelHits& mbHits,
                           int anchorSlot, int slots) {
     int overlap[kPropCount];
@@ -765,6 +771,7 @@ bool ValidateAgainstModel(Hyp& h, const ModelSig& mb, const ModelHits& mbHits,
     }
     if (overlapCount < 3) return false;
 
+    bool matched = false;
     for (const HitWin& hit : mbHits.hits) {
         for (int k = 0; k < overlapCount; ++k) {
             const int q = overlap[k];
@@ -797,6 +804,7 @@ bool ValidateAgainstModel(Hyp& h, const ModelSig& mb, const ModelHits& mbHits,
                 }
             }
             if (ok) {
+                matched = true;
                 bool dup = false;
                 for (const CrossRow& existing : h.crossRows) {
                     if (existing.rowAddr == rowBase && existing.modelKey == mb.key) dup = true;
@@ -810,7 +818,7 @@ bool ValidateAgainstModel(Hyp& h, const ModelSig& mb, const ModelHits& mbHits,
             }
         }
     }
-    return false;
+    return matched;
 }
 
 // ---------------------------------------------------------------------------

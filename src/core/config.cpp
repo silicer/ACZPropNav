@@ -544,7 +544,12 @@ private:
 
         SkipBlanks();
         if (!OnlyBlankOrCommentLeft()) {
-            const std::string rest = TrimCopy(text_.substr(pos_));
+            size_t restEnd = pos_;
+            while (restEnd < text_.size() && !IsLineEnd(text_[restEnd]) &&
+                   !IsCommentStart(text_[restEnd])) {
+                ++restEnd;
+            }
+            const std::string rest = TrimCopy(text_.substr(pos_, restEnd - pos_));
             Warn(line, "model '%s': unexpected text after the value '%s' (ignored)", key.c_str(), rest.c_str());
         }
         SkipRestOfLine();
@@ -699,6 +704,7 @@ private:
         }
 
         bool blank = true;
+        bool rewound = false;
         std::string value;
         if (hasEquals && !AtValueEnd()) {
             const size_t tokenStart = pos_;
@@ -709,12 +715,13 @@ private:
             float ignored = 0.0f;
             if (nextIsAssignment && !ParseFloatValue(token, ignored)) {
                 pos_ = tokenStart;
+                rewound = true;
             } else {
                 blank = false;
                 value = token;
             }
         }
-        SkipRestOfLine();
+        if (!rewound) SkipRestOfLine();
         ApplyRuntime(keyRaw, key, blank, value, line);
     }
 
@@ -954,6 +961,16 @@ void SanitizeSet(FieldSet& fields, const std::string& where, std::vector<std::st
     SanitizeField(fields.lockonRange, 0.0f, 100000.0f, "LockonRange", where, warnings);
 }
 
+// [vanilla] carries raw ACZ .wpb discovery values (lead=28..80 frames, range=2000..3000 m),
+// NOT 0..1 PN blend weights or 0.1..120 s timers. Only catch absurd/non-finite entries.
+void SanitizeVanillaSet(FieldSet& fields, const std::string& where, std::vector<std::string>& warnings) {
+    SanitizeField(fields.homingForesightAmount, 0.0f, 10000.0f, "HomingForesightAmount", where, warnings);
+    SanitizeField(fields.maxHomingAngle, 0.0f, 360.0f, "MaxHomingAngle", where, warnings);
+    SanitizeField(fields.maxRotationAngle, 0.0f, 10000.0f, "MaxRotationAngle", where, warnings);
+    SanitizeField(fields.lifeTime, 0.1f, 100000.0f, "LifeTime", where, warnings);
+    SanitizeField(fields.lockonRange, 0.0f, 100000.0f, "LockonRange", where, warnings);
+}
+
 }  // namespace
 
 // ===========================================================================
@@ -1102,10 +1119,9 @@ void Config::Sanitize() {
         SanitizeSet(model.player, std::string("[") + SideName(Side::Player) + "] " + model.key, warnings);
         SanitizeSet(model.enemy, std::string("[") + SideName(Side::Enemy) + "] " + model.key, warnings);
     }
-    // [vanilla] values are discovery signatures, not overrides, but they must
-    // stay inside the same valid ranges.
+    // [vanilla] values are ACZ .wpb discovery signatures, not override multipliers.
     for (MissileModel& model : vanilla) {
-        SanitizeSet(model.player, std::string("[vanilla] ") + model.key, warnings);
+        SanitizeVanillaSet(model.player, std::string("[vanilla] ") + model.key, warnings);
     }
     // `loaded` is intentionally untouched: it records whether the file itself
     // was readable/parsed, which is independent of value clamping.

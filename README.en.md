@@ -74,7 +74,7 @@ The default config is intentionally quiet. To see proof, set `LogLevel = 2` in t
 `[runtime]` section of `ACZero\ACZPropNav.ini`, then read `ACZero\ACZPropNav.log`:
 
 ```
-[CORE] ACZPropNav 1.0.0
+[CORE] ACZPropNav 1.0.2
 [CORE] MSLPN: HOOK exe+0x13ECA0 installed (...)
 [CORE] MSLPN: full PN for the whole flight: no terminal hand-back (TerminalZone=0)
 ```

@@ -74,7 +74,7 @@ jobs:
 
       # `build.sh test` builds every target and then runs the six offline test
       # binaries. On Windows they execute natively, so this is the full suite
-      # (69 pnsim assertions + initest/memtest/hooktest/hwwatchtest/smoke).
+      # (89 pnsim assertions + initest/memtest/hooktest/hwwatchtest/smoke).
       - name: Build and run all offline tests
         run: ./build.sh test
 

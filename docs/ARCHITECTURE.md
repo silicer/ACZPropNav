@@ -166,7 +166,7 @@ of expressing it as an aim point.
 * `initest` — INI parser vs. the real `AC8PropNav.ini` (11 player + 1 enemy models,
   blank = vanilla, legacy `msl = 0.8`, longest-key-first resolution, clamping).
 * `pnsim` — guidance math + engagement sim: tail-chase vs PN vs blend over many
-  geometries; prints miss distances, hit rates, FOV losses. **69 assertions**; the only
+  geometries; prints miss distances, hit rates, FOV losses. **89 assertions**; the only
   suite that also runs natively on a non-Windows host.
 * `memtest` — synthesises a fake memory image (parameter table + entities) and
   checks the correlator finds exactly it, plus fault-safe read/write behaviour

@@ -985,6 +985,105 @@ void TestStep1B() {
                   "empty rotvec");
         }
     }
+
+    // (j12) REGRESSION: Step 1B calibration with an initial offset between vGameDir
+    // (`heading`) and MatrixAxis (`fwd0`), plus row-major vs column-major local axes.
+    {
+        using msl_steer::CalibEval;
+        using msl_steer::EvaluateCalib;
+        using msl_steer::WorldToLocalForAxis;
+
+        const Vec3 rInit(0.4f, 0.5f, 0.3f);
+        const Vec3 e0 = RotateByRotVec(Vec3(1, 0, 0), rInit);
+        const Vec3 e1 = RotateByRotVec(Vec3(0, 1, 0), rInit);
+        const Vec3 e2 = RotateByRotVec(Vec3(0, 0, 1), rInit);
+
+        // Column-major representation (basis vectors in columns -> axis=2, fwd0=e2).
+        const float mCol[16] = {
+            e0.x, e1.x, e2.x, 0.f,
+            e0.y, e1.y, e2.y, 0.f,
+            e0.z, e1.z, e2.z, 0.f,
+            0.f,  0.f,  0.f,  1.f,
+        };
+        // Row-major representation (basis vectors in rows -> axis=5, fwd0=e2).
+        const float mRow[16] = {
+            e0.x, e0.y, e0.z, 0.f,
+            e1.x, e1.y, e1.z, 0.f,
+            e2.x, e2.y, e2.z, 0.f,
+            0.f,  0.f,  0.f,  1.f,
+        };
+
+        const Vec3 fwd0 = MatrixAxis(mCol, 2);
+        // Simulate 10.45 deg static offset between velocity heading and matrix forward axis.
+        const Vec3 heading = RotateByRotVec(fwd0, e1 * DegToRad(10.45f));
+        const Vec3 d = NormalizedOr(RotateByRotVec(heading, e0 * 0.02f), fwd0);
+        Vec3 turnAxis;
+        Normalize(RotVecFromTo(heading, d, 1.57f), turnAxis);
+        const Vec3 probeWorld = turnAxis * 0.25f;
+
+        // Case A: game expects +world rotvec on column-major matrix (variant 0).
+        {
+            const Vec3 probeLocal = WorldToLocalForAxis(mCol, 2, probeWorld);
+            Vec3 vFwd[4];
+            bool vOk[4] = {true, true, true, true};
+            vFwd[0] = RotateByRotVec(fwd0, probeWorld);
+            vFwd[1] = RotateByRotVec(fwd0, probeWorld * -1.f);
+            vFwd[2] = RotateByRotVec(fwd0, probeLocal);
+            vFwd[3] = RotateByRotVec(fwd0, probeLocal * -1.f);
+            const CalibEval ev = EvaluateCalib(fwd0, probeWorld, vFwd, vOk, fwd0, true);
+            Check(ev.ok && ev.best == 0 && std::fabs(ev.achieved[0] - ev.expectedMove) < 1e-4f,
+                  "(j12a) Step 1B calibration succeeds with 10.45 deg heading-vs-fwd0 offset (+world)",
+                  Fmt("ok=%d best=%d ach=%.4f exp=%.4f base=%.6f s0=%.6f", ev.ok ? 1 : 0, ev.best,
+                      static_cast<double>(ev.achieved[0]), static_cast<double>(ev.expectedMove),
+                      static_cast<double>(ev.base), static_cast<double>(ev.scores[0])));
+        }
+
+        // Case B: game expects +local rotvec on row-major matrix (axis=5, variant 2).
+        {
+            const Vec3 probeLocal = WorldToLocalForAxis(mRow, 5, probeWorld);
+            auto localToWorldRow = [&](const Vec3& rvLocal) {
+                return e0 * rvLocal.x + e1 * rvLocal.y + e2 * rvLocal.z;
+            };
+            Vec3 vFwd[4];
+            bool vOk[4] = {true, true, true, true};
+            vFwd[0] = RotateByRotVec(fwd0, localToWorldRow(probeWorld));
+            vFwd[1] = RotateByRotVec(fwd0, localToWorldRow(probeWorld * -1.f));
+            vFwd[2] = RotateByRotVec(fwd0, localToWorldRow(probeLocal));
+            vFwd[3] = RotateByRotVec(fwd0, localToWorldRow(probeLocal * -1.f));
+            const CalibEval ev = EvaluateCalib(fwd0, probeWorld, vFwd, vOk, fwd0, true);
+            Check(ev.ok && ev.best == 2 && std::fabs(ev.achieved[2] - ev.expectedMove) < 1e-4f,
+                  "(j12b) Step 1B calibration handles row-major WorldToLocalForAxis (axis=5, +local)",
+                  Fmt("ok=%d best=%d ach=%.4f exp=%.4f s2=%.6f", ev.ok ? 1 : 0, ev.best,
+                      static_cast<double>(ev.achieved[2]), static_cast<double>(ev.expectedMove),
+                      static_cast<double>(ev.scores[2])));
+        }
+
+        // Case C: wrong rotation magnitude scale (e.g. 8x scale, achieved >> expected) rejected.
+        {
+            const Vec3 probeLocal = WorldToLocalForAxis(mCol, 2, probeWorld);
+            Vec3 vFwd[4];
+            bool vOk[4] = {true, true, true, true};
+            vFwd[0] = RotateByRotVec(fwd0, probeWorld * 8.f);
+            vFwd[1] = RotateByRotVec(fwd0, probeWorld * -8.f);
+            vFwd[2] = RotateByRotVec(fwd0, probeLocal * 8.f);
+            vFwd[3] = RotateByRotVec(fwd0, probeLocal * -8.f);
+            const CalibEval ev = EvaluateCalib(fwd0, probeWorld, vFwd, vOk, fwd0, true);
+            Check(!ev.ok, "(j12c) wrong rotvec magnitude scale is rejected by EvaluateCalib", "");
+        }
+
+        // Case D: zero-rotvec non-identity drift rejected.
+        {
+            Vec3 vFwd[4];
+            bool vOk[4] = {true, true, true, true};
+            vFwd[0] = RotateByRotVec(fwd0, probeWorld);
+            vFwd[1] = RotateByRotVec(fwd0, probeWorld * -1.f);
+            vFwd[2] = RotateByRotVec(fwd0, WorldToLocalForAxis(mCol, 2, probeWorld));
+            vFwd[3] = RotateByRotVec(fwd0, WorldToLocalForAxis(mCol, 2, probeWorld) * -1.f);
+            const Vec3 badZero = RotateByRotVec(fwd0, e0 * 0.2f);
+            const CalibEval ev = EvaluateCalib(fwd0, probeWorld, vFwd, vOk, badZero, true);
+            Check(!ev.ok, "(j12d) non-identity zero-rotvec drift is rejected", "");
+        }
+    }
 }
 
 // (k) STEP 2: true lambda-dot PN blended with one-frame pure pursuit.
@@ -1042,14 +1141,14 @@ void TestPn() {
                   static_cast<double>(out.thetaMax)));
     }
 
-    // Collision course, amount=1: Vr parallel to R -> lambdaDot 0 -> no turn.
+    // Collision course, amount=1: Vr anti-parallel to R (closing vc > 0) -> lambdaDot 0 -> no turn.
     {
         PnInput in;
         in.p = Vec3();
         const Vec3 v(10.f * std::cos(0.35f), 10.f * std::sin(0.35f), 0.f);
         in.v = v;
         in.target = Vec3(1000, 0, 0);
-        in.targetVel = v + Vec3(9.f, 0, 0);
+        in.targetVel = v - Vec3(9.f, 0, 0);
         in.gameFps = 60.f;
         in.amount = 1.f;
         in.maxRotationDegPerSec = 1e6f;
@@ -1427,6 +1526,87 @@ void TestPn() {
         Check(worstTurn <= 1e-6f || worstTurn < 1.5708f,
               "(k13d) terminal sweep: commanded turn stays below a quarter turn",
               Fmt("worst=%.4f rad", static_cast<double>(worstTurn)));
+    }
+
+    // (k16) REGRESSION: receding off-boresight target (vc <= 0) must steer toward target,
+    // never away from it.
+    {
+        PnInput in;
+        in.p = Vec3();
+        in.v = Vec3(10.f, 0, 0);
+        in.target = Vec3(500.f, 100.f, 0.f);
+        in.targetVel = Vec3(20.f, 0.f, 0.f);  // recedes faster than missile closes -> vc < 0
+        in.gameFps = 60.f;
+        in.amount = 1.f;
+        in.maxRotationDegPerSec = 180.f;
+        PnOutput out;
+        const bool ok = ComputePn(in, out);
+        Vec3 uR, dirOld, dirNew;
+        Normalize(in.target - in.p, uR);
+        Normalize(in.v, dirOld);
+        Normalize(out.vNew, dirNew);
+        Check(ok && out.turnRad > 1e-4f && Dot(dirNew, uR) > Dot(dirOld, uR),
+              "(k16) receding off-boresight target (vc <= 0) turns toward target, never away",
+              Fmt("dotOld=%.6f dotNew=%.6f turn=%.5f", static_cast<double>(Dot(dirOld, uR)),
+                  static_cast<double>(Dot(dirNew, uR)), static_cast<double>(out.turnRad)));
+    }
+
+    // (k17) REGRESSION: MaxHomingAngle = 360 and (180, 360) must unlock the full sphere
+    // rather than being ignored or wrapping via cos(coneHalfDeg).
+    {
+        using msl_steer::InSeekerCone;
+        using msl_steer::ResolveConeHalfDeg;
+        const float h360 = ResolveConeHalfDeg(90.f, true, 360.f);
+        const float h270 = ResolveConeHalfDeg(90.f, true, 270.f);
+        const float h180 = ResolveConeHalfDeg(90.f, true, 180.f);
+        const float h90 = ResolveConeHalfDeg(60.f, true, 90.f);
+        const float h0 = ResolveConeHalfDeg(60.f, true, 0.f);
+        const float hDef = ResolveConeHalfDeg(60.f, false, 0.f);
+        Check(h360 == 180.f && h270 == 180.f && h180 == 180.f,
+              "(k17a) ResolveConeHalfDeg clamps >=180 (including 270 and 360) to 180 full sphere",
+              Fmt("360->%.1f 270->%.1f 180->%.1f", static_cast<double>(h360),
+                  static_cast<double>(h270), static_cast<double>(h180)));
+        Check(h90 == 90.f && h0 == 0.f && hDef == 60.f,
+              "(k17b) ResolveConeHalfDeg preserves 0..180 overrides and vanilla default",
+              Fmt("90->%.1f 0->%.1f def->%.1f", static_cast<double>(h90), static_cast<double>(h0),
+                  static_cast<double>(hDef)));
+
+        const Vec3 fwd(1.f, 0.f, 0.f);
+        const Vec3 astern(-1.f, 0.f, 0.f);
+        const Vec3 abeam89(std::cos(DegToRad(89.f)), std::sin(DegToRad(89.f)), 0.f);
+        const Vec3 abeam91(std::cos(DegToRad(91.f)), std::sin(DegToRad(91.f)), 0.f);
+        const Vec3 off1(std::cos(DegToRad(1.f)), std::sin(DegToRad(1.f)), 0.f);
+        Check(InSeekerCone(fwd, astern, h360) && InSeekerCone(fwd, astern, h270),
+              "(k17c) 270/360 cone never rejects target even 180 deg astern", "");
+        Check(InSeekerCone(fwd, abeam89, h90) && !InSeekerCone(fwd, abeam91, h90),
+              "(k17d) 90 deg cone accepts 89 deg and rejects 91 deg", "");
+        Check(!InSeekerCone(fwd, off1, h0), "(k17e) 0 deg cone rejects 1 deg off-boresight", "");
+    }
+
+    // (k18) REGRESSION: target velocity estimator must not double-EMA on the same frame
+    // and must initialize cleanly on the first adjacent-frame sample without zero bias.
+    {
+        using msl_steer::TargetVelState;
+        using msl_steer::UpdateTargetVel;
+        TargetVelState st;
+        const Vec3 v1 = UpdateTargetVel(st, 10, Vec3(100.f, 0.f, 0.f), 102.4f);
+        Check(Length(v1) == 0.f && !st.velSmoothValid,
+              "(k18a) first sighting yields 0 vel and leaves velSmoothValid=false", "");
+
+        const Vec3 v2 = UpdateTargetVel(st, 11, Vec3(120.f, 0.f, 0.f), 102.4f);
+        Check(st.velSmoothValid && MaxCompDiff(v2, Vec3(20.f, 0.f, 0.f)) < 1e-4f,
+              "(k18b) first adjacent-frame diff initializes velSmooth without zero bias",
+              Fmt("v2.x=%.3f", static_cast<double>(v2.x)));
+
+        // Second query on the SAME frame (two live missiles tracking same target): no double EMA.
+        const Vec3 v2dup = UpdateTargetVel(st, 11, Vec3(120.f, 0.f, 0.f), 102.4f);
+        Check(MaxCompDiff(v2dup, v2) == 0.f,
+              "(k18c) second lookup on same frame returns exact cached velocity", "");
+
+        // Teleport breaks continuity and clears velSmoothValid.
+        const Vec3 vTeleport = UpdateTargetVel(st, 12, Vec3(1000.f, 0.f, 0.f), 102.4f);
+        Check(Length(vTeleport) == 0.f && !st.velSmoothValid,
+              "(k18d) teleport drops velSmoothValid and returns 0", "");
     }
 }
 

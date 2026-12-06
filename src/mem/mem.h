@@ -1,7 +1,7 @@
 // ACZPropNav - fault-safe process memory primitives, region enumeration and scanners.
 //
 // Everything here is designed to be safe to run inside a live, running game:
-//  - every dereference goes through __try/__except,
+//  - every dereference is kernel-mediated (ReadProcessMemory / WriteProcessMemory),
 //  - scans only touch committed, readable memory that VirtualQueryEx reports,
 //  - writes re-protect the page, write, restore, and are size/alignment checked.
 #pragma once

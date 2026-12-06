@@ -8,7 +8,7 @@ described here because they share the INI surface, the logging, the safety rules
 "run the game first, then correct it" structure; §10 covers the integrator path.
 
 Status: **implemented, in-game verified, offline-green**. `./build.sh test`:
-**`pnsim` 69 assertions**, plus `initest` / `memtest` / `hooktest` / `hwwatchtest` /
+**`pnsim` 89 assertions**, plus `initest` / `memtest` / `hooktest` / `hwwatchtest` /
 `smoke` (the last five are Windows PE binaries).
 
 Files: `src/pn/msl_pn.h`, `src/pn/msl_pn.cpp` (hook + slot scan + logging),
@@ -62,8 +62,8 @@ displacement (same speed, rate-limited turn) would have put it.
   16-entry detail ring that `Tick` drains).
 * **Apply** (once per frame): for each live slot (`ctrl+0x6E8` bit set):
   1. `owner = slot+0x44` (`0xFF` → skip); player iff `owner == *(u8)(base+0x3409F2)`.
-  2. `FS = [player]` / `[enemy]` `msl` block; `amount = HomingForesightAmount`
-     (`> 0.001` required).
+  2. `FS = [player]` / `[enemy]` `msl` block (`HomingForesightAmount` present; explicit `0`
+     arms rate-limited pure pursuit).
   3. `tObj/tPart = slot+0x42/+0x43` (`0xFF` → skip); resolve
      `objArray[tObj] -> +0x110` parts `+ 0x520*tPart + 0x258` = target position
      vec4. `objArray` comes from the game's own ctrl-relative path
@@ -71,30 +71,34 @@ displacement (same speed, rate-limited turn) would have put it.
      `world = *(u64)(base+0x3409F8)`, `objArray = *(u64)(world+0x697B8)` as the
      fallback; object count from `world+0xA87E4`.
   4. Target velocity = position difference between two adjacent game frames
-     (per-frame cache keyed `(tObj<<8)|tPart`, 64 entries).
+     (per-frame cache keyed `(tObj<<8)|tPart`, 64 entries with LRU eviction and
+     single-EMA-per-frame guarantee).
   5. `.wpb` sanity: `P = *(u64)(slot+0x30)`, `*(u32)(P-0x10) == 0x10`,
-     `*(u8)(P+0x48) == 2`; `speed_mps = *(u16)(P+0x44)` (fallback 1000).
+     `*(u8)(P+0x48) == 2`.
   6. Missile displacement `v`: `vGame` is read straight from `slot+0x20..0x28` (the step
      the game just applied this frame), and the *guidance basis* is our own cached unit
      heading `dir` from the last frame, scaled to `|vGame|`. The per-slot cache is keyed
-     by the **slot row index** (0..15) — see the two-missile fix at the bottom.
-     (The older "derive velocity from a per-slot position cache" scheme is gone.)
-  7. PN (`src/pn/msl_steer.h`):
-     `R = T - p`; `uR = R/|R|`; `vc = |v| - dot(uR, Vt)`, floored at `0.2|v|`;
-     `tGo = clamp(|R|/vc, 0, 600)`; `aim = T + Vt*tGo*amount`;
-     `d = normalize(aim-p)`; `f = v/|v|`; `theta = acos(dot(f,d))`;
-     `dt_game = clamp(|v|/speed_mps, 1/240, 1/20)`;
-     `thetaMax = (MaxRotationAngle or 180°) * dt_game`; rotate `f` toward `d` by
-     `min(theta, thetaMax)`; `vNew = |v| * dir`.
-  8. Write (unless `DryRun=1`): `slot+0x00/+0x04/+0x08 = p + (vNew - v)`
-     (**w lane `+0x0C` stays 1.0f**); optionally refresh the output cache
-     `slot+0x20..0x28 = vNew`, `slot+0x2C = 0` for intra-frame consistency;
-     update the slot cache with the written position/displacement.
+     by the **slot row index** (0..15) and detects row reuse via `owner`/`ownerPart`,
+     `slot+0x40` trail handle, `slot+0x38` traveled distance, and position continuity.
+  7. PN (`src/pn/msl_steer.h::ComputePn`):
+     `R = T - p`; `Vr = Vt - vBasis`; `r2 = max(|R|^2, max(2|v|, 25)^2)`;
+     `lambdaVec = (R x Vr)/r2`; `omegaPN = N * lambdaVec` (falling back to pure pursuit
+     when closing speed `vc = -dot(Vr, uR) <= 0`);
+     `omegaP = pursuit rotation from uV to uR`;
+     `dt_game = 1 / *(u32*)(ctrl+0x6EC)`;
+     `thetaMax = (MaxRotationAngle or 180°) * dt_game`;
+     clamp each endpoint (`dirPursuit`, `dirPn`) to `thetaMax` and slerp between them by
+     `amount`; `vNew = |vGame| * dir`.
+  8. Seeker cone (`ResolveConeHalfDeg`/`InSeekerCone`, `MaxHomingAngle >= 180`/`360`
+     = full sphere), checked against actual PN heading `dir`.
+     Write (unless `DryRun=1` or inside `TerminalZone * 5.12`):
+     `slot+0x00/+0x04/+0x08 = p + (vNew - vGame)` (**w lane `+0x0C` stays 1.0f**);
+     refresh `slot+0x20..0x28 = vNew`, `slot+0x2C = 0`; update slot cache.
 * **Never touched** (safety list): `ctrl+0x6E8`, `slot+0x30`, `slot+0x40`,
   `slot+0x42..0x45`.
 * **Guards**: hook only when `GuidanceOverride = 1`, at least one side's `msl`
-  has `HomingForesightAmount > 0`, and neither `Probe=1` nor `HwWatch=1` is
-  active. `DryRun=1` computes and logs but writes nothing.
+  declares `HomingForesightAmount` (including `0` for A/B pursuit), and neither
+  `Probe=1` nor `HwWatch=1` is active. `DryRun=1` computes and logs but writes nothing.
 
 ## INI mapping
 
@@ -102,10 +106,10 @@ displacement (same speed, rate-limited turn) would have put it.
 | --- | --- | --- |
 | `[player] msl HomingForesightAmount` | PN blend: `0` = pure pursuit (rate-limited by `MaxRotationAngle`), `1` = full PN (`N = PnGain`). **Blank = that model is left vanilla**; an explicit `0` still arms the mod in pursuit mode, which is what makes an A/B baseline possible. Ships at `0.7`. | the **only** source for this path (the engine does not reveal the weapon per slot) |
 | `[enemy] msl HomingForesightAmount` | same PN blend for every non-player missile (hostile **and** wingman, since they share the record family). Ships at `0.3` (mostly pursuit for NPCs). | **not used** |
-| `[player]/[enemy] msl MaxRotationAngle` | per-frame turn limit; blank ⇒ 180 °/s. | per-frame turn limit; blank ⇒ 45 °/s, additionally bounded by the game's own clamp |
+| `[player]/[enemy] msl MaxRotationAngle` | per-frame turn limit; blank ⇒ 180 °/s. | per-frame turn limit; blank ⇒ 180 °/s, additionally bounded by the game's own clamp |
 | `[runtime] GuidanceOverride` | master switch (0 = no PN at all) — both paths | same |
 | `[runtime] DryRun` | log-only mode | same |
-| `MaxHomingAngle` | seeker cone HALF-angle in degrees. Overrides the game's own `P+0x4A` (startAng) when set; the PN write is refused (and counted as `outOfCone=`) when the target falls outside it. | same, blank ⇒ 90° |
+| `MaxHomingAngle` | seeker cone HALF-angle in degrees (`>= 180` / `360` = full sphere). Overrides the game's own `P+0x4A` (startAng) when set; the PN write is refused (and counted as `outOfCone=`) when the target falls outside it. | same, blank ⇒ 90° |
 | `LifeTime`, `LockonRange` | **not wired** — the vanilla range/lifetime kill and the HUD lock ring still apply unchanged. | same |
 
 ## Logging (`ACZPropNav.key.log`, all `MSLPN:` prefixed)
@@ -127,8 +131,8 @@ displacement (same speed, rate-limited turn) would have put it.
   heuristic in `Apply` cannot then tell frames apart, so the guidance basis and the
   target-velocity finite difference degrade - normally never fires at 60 fps);
 * `outOfCone=` (seeker cone refused the write), `terminal=` (frames inside
-  `TerminalZone`, 0 unless opted in) and `staleDir=` (a cached heading disagreed with
-  the game by >30 deg, i.e. a slot row was reused) in the 2 s summary;
+  `TerminalZone`, 0 unless opted in) and `staleDir=` (slot row was reused by a
+  new missile) in the 2 s summary;
 * `MSLPN: HOOK exe+0x13ECA0 installed …` once the deferred install lands (this one is
   `Info()`, so it shows up even at `LogLevel = 1`).
 
@@ -184,13 +188,13 @@ What the shipping code does now (`src/pn/msl_pn.cpp`):
    "target valid + guidance applied" flag).
 4. **Convention auto-calibration (once per run, scratch memory only, never a live
    missile).** Read the current Euler angles, build the matrix with `FUN_140202FA0`,
-   then pick the matrix direction (6 candidates: the 3 row-major columns and the 3
-   rows, so either storage order is covered) with the largest dot product against the
-   heading. Then try the 4 rotation-vector variants — (0) world axis as computed,
-   (1) negated, (2) world→local via the matrix transpose, (3) negated local — apply
-   each with `FUN_1402036D0` to a scratch Euler copy, rebuild the matrix and score
-   `dot(forward_variant, d)`. The best variant wins if it beats `dot(heading,d)` by
-   `1e-4`; the result is logged once as
+   pick the matrix axis `fwd0` (candidates 0..2 columns, 3..5 rows, preserving sign)
+   with largest `|dot|`, then wait until `probeWorld` (0.25 rad synthetic turn)
+   diverges from `WorldToLocalForAxis(mat, axis, probeWorld)` (`>= 0.20 rad`).
+   Probe zero rotvec plus the 4 variants (`±world`, `±local`) on scratch Euler
+   copies, evaluating `EvaluateCalib(fwd0, ...)` against `targetFwd =
+   RotateByRotVec(fwd0, probeWorld)` (with zero-drift and 0.5x..1.8x magnitude checks)
+   so any static offset between `vGameDir` and `fwd0` cancels cleanly. Logged once as:
 
    ```
    MSLPN: STEP1B orientation calibration: axis=<0..5> variant=<0..3> ok=<0|1>
@@ -424,17 +428,18 @@ the C handler with the slot pointer. The handler:
 4. Runs `pn.cpp::ComputeGuidance` — the **lead-point** form (see the box at the top of
    `docs/PN.md`), not `ComputePn` — with `HomingForesightAmount` / `MaxRotationAngle` /
    `MaxHomingAngle` from the **`[player] msl`** entry (the engine does not reveal which
-   weapon a slot belongs to).
-5. Rejects unreliable geometry: `|v|` outside `0.02…60` m/frame, range outside
-   `30…30000` m, out of cone, or `tGo > 8 s` (counted as `badGeometry`).
+   weapon a slot belongs to; explicit `0` runs rate-limited pursuit, blank `MaxRotationAngle`
+   defaults to `180 °/s`). Target velocity and heading basis use sanitized step + EMA and
+   slot-history `prevDir` continuity.
+5. Rejects unreliable geometry: `|v|` outside `0.02…400`, range outside
+   `10…150000`, out of cone, or `tGo > 19.5 s` (counted as `badGeometry`).
 6. Writes `slot+0x20..0x28 = desiredDir · |v|`, `slot+0x2C = 0` — **speed magnitude
    preserved**, so the game's collision sweep (`pos→pos+vel`) stays correct.
 
-**Logging.** `PN 积分器钩子已安装 / PN integrator hooked at exe+0x90510 …` once, then a
-periodic stats line (`frames= launches= slots= callers= nonMissile= lastRange=
-lastSpeed= frame=`), and `PN applied: …` detail on the first 20 frames and every 300th.
-The startup byte check and its signature fallback are logged too — see
-`docs/CALIBRATION.md` §5.
+**Logging.** `PN 积分器钩子已安装 / PN integrator hooked at exe+0x90510 …` once, then
+periodic `Key()` stats/heartbeat lines and `Debug()` details drained cleanly from fixed
+rings in `Tick()` (never logging or allocating on the game thread). The startup byte check
+and its signature fallback are logged too — see `docs/CALIBRATION.md` §5.
 
 **Verified in-game:** `launches=6` for 6 QAAMs fired, `applied=1022` frames actually
 steered, `nonMissile=0`, caller `exe+0x9F4E6` inside the predicted WeaponEx range, and the

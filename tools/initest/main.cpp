@@ -503,6 +503,26 @@ void TestLegacyAndBlank() {
     }
 
     {
+        // REGRESSION: trailing-text warning on legacy shorthand must stop at EOL/comment,
+        // not dump the rest of the file into the warning.
+        acz::Config cfg;
+        if (!LoadOrFail("legacy: trailing text load",
+                        "[player]\n"
+                        "msl = 0.5 bogus ; comment\n"
+                        "qaam = 0.8\n",
+                        cfg))
+            return;
+        CheckWarningCount(cfg, 1, "legacy: trailing text produces exactly one warning");
+        Check(AnyWarningContains(cfg, "bogus") && !AnyWarningContains(cfg, "qaam"),
+              "legacy: trailing-text warning spans only the offending line", cfg.WarningSummary());
+        const acz::FieldSet* msl = FindFields(cfg, acz::Side::Player, "msl");
+        const acz::FieldSet* qaam = FindFields(cfg, acz::Side::Player, "qaam");
+        Check(msl != nullptr && EqOpt(msl->homingForesightAmount, 0.5f) &&
+                  qaam != nullptr && EqOpt(qaam->homingForesightAmount, 0.8f),
+              "legacy: trailing text does not break the next line");
+    }
+
+    {
         acz::Config cfg;
         if (!LoadOrFail("blank: load",
                         "[player]\n"
@@ -1107,6 +1127,18 @@ void TestRuntime() {
         Check(upper.runtime.leadMode == "absolute", "runtime: LeadMode = ABSOLUTE is lower-cased canonically",
               "got '" + upper.runtime.leadMode + "'");
     }
+
+    {
+        // REGRESSION: same-line "BlankKey = NextKey = 90" in [runtime] must rewind
+        // without discarding the rest of the line.
+        acz::Config cfg;
+        if (!LoadOrFail("runtime: same-line blank load",
+                        "[runtime]\nLogLevel = TickHz = 90\n", cfg))
+            return;
+        CheckWarningCount(cfg, 0, "runtime: same-line blank key has no warnings");
+        Check(cfg.runtime.logLevel == 1 && cfg.runtime.tickHz == 90,
+              "runtime: same-line blank key preserves default and still parses next key");
+    }
 }
 
 // ===========================================================================
@@ -1201,6 +1233,37 @@ void TestVanilla() {
         Check(model != nullptr && EqOpt(model->player.lifeTime, 9.0f) && model->player.Count() == 1,
               "vanilla: single-value entry keeps exactly that one value",
               model ? Fmt("Count=%d", model->player.Count()) : std::string("model missing"));
+    }
+
+    {
+        // REGRESSION: ACZ .wpb discovery values (lead=40/80 frames, range=3000/2000 m)
+        // must NOT be clamped to [0,1] / [0.1,120].
+        acz::Config cfg;
+        if (!LoadOrFail("vanilla: ACZ wpb values load",
+                        "[vanilla]\n"
+                        "msl = {\n"
+                        "    HomingForesightAmount = 40\n"
+                        "    MaxHomingAngle        = 90\n"
+                        "    LifeTime              = 3000\n"
+                        "    LockonRange           = 1600\n"
+                        "}\n"
+                        "qaam = {\n"
+                        "    HomingForesightAmount = 80\n"
+                        "    LifeTime              = 2000\n"
+                        "}\n",
+                        cfg))
+            return;
+        CheckWarningCount(cfg, 0, "vanilla: documented ACZ .wpb values produce zero warnings");
+        const acz::MissileModel* msl = FindModel(cfg.vanilla, "msl");
+        const acz::MissileModel* qaam = FindModel(cfg.vanilla, "qaam");
+        Check(msl != nullptr && EqOpt(msl->player.homingForesightAmount, 40.0f) &&
+                  EqOpt(msl->player.maxHomingAngle, 90.0f) &&
+                  EqOpt(msl->player.lifeTime, 3000.0f) &&
+                  EqOpt(msl->player.lockonRange, 1600.0f),
+              "vanilla: msl discovery values (40, 90, 3000, 1600) survive unclamped");
+        Check(qaam != nullptr && EqOpt(qaam->player.homingForesightAmount, 80.0f) &&
+                  EqOpt(qaam->player.lifeTime, 2000.0f),
+              "vanilla: secondary discovery values (80, 2000) survive unclamped");
     }
 }
 

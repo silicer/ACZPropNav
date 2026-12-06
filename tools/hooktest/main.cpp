@@ -421,6 +421,9 @@ const LenCase kLenCases[] = {
     {{0xC5, 0xF8, 0x77}, 3, 3, 1, "vzeroupper (VEX)"},
     {{0xCD, 0x29}, 2, 2, 1, "int 0x29"},
     {{0x48, 0x63, 0xC1}, 3, 3, 1, "movsxd rax, ecx"},
+    {{0x66, 0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00}, 8, 8, 1, "66 REX.W sub rsp, imm32"},
+    {{0x0F, 0xB9, 0xC0}, 3, 3, 1, "ud1 eax, eax"},
+    {{0x0F, 0xFF, 0xC0}, 3, 3, 1, "ud0 eax, eax"},
     // --- relative control flow: decodable but NOT relocatable ---
     {{0xE8, 0x00, 0x00, 0x00, 0x00}, 5, 5, 0, "call rel32"},
     {{0xE9, 0x00, 0x00, 0x00, 0x00}, 5, 5, 0, "jmp rel32"},
@@ -440,6 +443,10 @@ const LenCase kLenCases[] = {
     {{0x0F, 0x84, 0x00, 0x00}, 4, 0, -1, "truncated: jz rel32 missing bytes"},
     {{0x62}, 1, 0, -1, "unsupported: EVEX prefix"},
     {{0x0F}, 1, 0, -1, "truncated: lone 0F escape"},
+    {{0x0F, 0x38}, 2, 0, -1, "truncated: 0F 38 without op3"},
+    {{0x0F, 0x3A}, 2, 0, -1, "truncated: 0F 3A without op3"},
+    {{0x0F, 0x04, 0xC0}, 3, 0, -1, "unsupported: unassigned 0F 04"},
+    {{0x66, 0x0F, 0x78, 0xC0, 0x01, 0x02}, 6, 0, -1, "unsupported: 66 0F 78 (extrq)"},
 };
 
 bool Test4() {
@@ -471,6 +478,26 @@ bool Test4() {
     Check(acz::hook::InstructionLength(padded, 0) == 0, "zero maxLen returns 0");
     Check(!acz::hook::InstructionRelocatable(padded, 2),
           "InstructionRelocatable rejects a length that is not one instruction");
+
+    // ud1 (0F B9) and ud0 (0F FF) must be treated as terminal so Probe refuses
+    // to overwrite past the trap into the following function.
+    uint8_t ud1Stub[32];
+    std::memset(ud1Stub, 0x90, sizeof(ud1Stub));
+    ud1Stub[0] = 0x0F;
+    ud1Stub[1] = 0xB9;
+    ud1Stub[2] = 0xC0;
+    size_t udStolen = 0;
+    std::string udWhy;
+    Check(!acz::hook::Probe(ud1Stub, udStolen, udWhy),
+          "Probe treats 0F B9 (ud1) at offset 0 as terminal and refuses");
+
+    uint8_t ud0Stub[32];
+    std::memset(ud0Stub, 0x90, sizeof(ud0Stub));
+    ud0Stub[0] = 0x0F;
+    ud0Stub[1] = 0xFF;
+    ud0Stub[2] = 0xC0;
+    Check(!acz::hook::Probe(ud0Stub, udStolen, udWhy),
+          "Probe treats 0F FF (ud0) at offset 0 as terminal and refuses");
     return g_testOk;
 }
 

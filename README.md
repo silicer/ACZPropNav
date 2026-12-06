@@ -106,7 +106,7 @@ INI 文件本身也带逐项中文注释。
 3. 看 `ACZero\ACZPropNav.log`，应出现：
 
 ```
-[CORE] ACZPropNav 1.0.1
+[CORE] ACZPropNav 1.0.2
 [CORE] MSLPN: HOOK exe+0x13ECA0 installed (...)
 [CORE] MSLPN: full PN for the whole flight: no terminal hand-back (TerminalZone=0)
 ```
@@ -135,7 +135,7 @@ INI 文件本身也带逐项中文注释。
 
 * ✅ **两条路径都已真机验证命中**：普通 MSL 命中；特殊武器实测 QAAM **6 发全命中**。
   多局运行 0 崩溃。
-* ✅ 离线测试 69 项断言全绿（`pnsim`）+ 5 个 Windows 测试程序。
+* ✅ 离线测试 89 项断言全绿（`pnsim`）+ 5 个 Windows 测试程序。
 * ⚠️ **弹体视觉朝向不做同步**：弹道正确，但导弹模型朝向可能比真实轨迹略微滞后。
   运行时自检失败会自动关闭该功能，不影响弹道。
 * ⚠️ `LifeTime` / `LockonRange` 在普通 MSL 的 PN 路径上未接线，仍由原版负责

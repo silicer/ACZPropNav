@@ -272,10 +272,10 @@ does internally — that came from the in-game runs.
 
 ## 5. Production pipeline (pseudocode)
 
-`GuidanceResult ComputeGuidance(in, params)` — the `pn.cpp` reference pipeline, called by
-the simulator and available to any future adapter. **The two shipping hooks do not call
-this**; they run `msl_steer.h::ComputePn` (`docs/MSL_PN.md` "STEP 2"), which is the rate
-form of the same law. One call per missile per frame:
+`GuidanceResult ComputeGuidance(in, params)` — the `pn.cpp` pipeline, used by
+the offline simulator and the special-weapon `0x90510` integrator hook. The
+plain-MSL `0x13ECA0` hook runs `msl_steer.h::ComputePn` (`docs/MSL_PN.md` "STEP 2"),
+which is the λ̇ rate form of the same law. One call per missile per frame:
 
 ```
 if (!allFinite(in) || dt < 0 || !allFinite(params))        -> valid=false, dir=0
@@ -374,13 +374,16 @@ PASS  (i1) msl_steer::Compute valid for a simple pursuit geometry
 ...
 PASS  (k14c) that turn is non-zero and rate limited
 PASS  (k13d) terminal sweep: commanded turn stays below a quarter turn
---- 69 checks, 0 failure(s) ---
+...
+--- 89 checks, 0 failure(s) ---
 ```
 
-The `(i*)`–`(k*)` block is what pins the shipped behaviour: `(k11a1)/(k11a2)` the
-frame-time/units fix (90 °/s at 60 fps = 1.50 °/frame, was 3× too big),
-`(k11b1)–(k11b3)` the direction-blend invariants, `(k13a–d)` the `rmin` terminal guard,
-`(k14a–c)` the anti-parallel (target dead astern) case.
+The `(i*)`–`(k*)` / `(j12*)` block pins the shipped behaviour: `(k11a1)/(k11a2)`
+the frame-time/units fix (90 °/s at 60 fps = 1.50 °/frame), `(k11b1)–(k11b3)` the
+direction-blend invariants, `(k13a–d)` the `rmin` terminal guard, `(k14a–c)` the
+anti-parallel (target dead astern) case, `(k16)` the receding (`vc <= 0`) pursuit
+fallback, `(k17*)` seeker cone clamping (`>=180`/`360` full sphere), `(k18*)`
+single-EMA-per-frame target velocity estimator, and `(j12*)` Step 1B calibration.
 
 ### 7.2 Sweep A — vanilla ACZ MSL seeker (FOV 75°, 40 °/s, 9 s)
 

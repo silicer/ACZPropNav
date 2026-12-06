@@ -331,7 +331,7 @@ std::vector<uint8_t>& ScratchBuffer() {
 }
 
 // Copies `r` into a scratch buffer in overlapping chunks and invokes
-// fn(chunkBytes, chunkLen, isLast).  The chunk start is always 4-byte aligned
+// fn(chunkBytes, chunkLen, chunkOffset, isLast).  The chunk start is always 4-byte aligned
 // (regions are page aligned and `step` is a multiple of 4 for the float scanner
 // because its overlap is), which the float scanner relies on.
 template <typename Fn>
@@ -351,7 +351,7 @@ void ForEachChunk(const Region& r, size_t overlap, Fn&& fn) {
             off = (off + 3u) & ~static_cast<size_t>(3u);  // keep chunk starts aligned
             continue;
         }
-        fn(buf.data(), chunkLen, last);
+        fn(buf.data(), chunkLen, off, last);
         if (last) return;
         off += (step < chunkLen) ? step : chunkLen;
     }
@@ -498,7 +498,7 @@ bool WriteBytes(uintptr_t addr, const void* src, size_t size) {
     // therefore leave the second page PAGE_READONLY (or PAGE_EXECUTE_READ) instead of
     // its original PAGE_READWRITE, and the game's own next write there would fault.
     // Save each page's own protection, do the copy once, then restore each page.
-    constexpr int kMaxPages = 8;
+    constexpr int kMaxPages = 20;
     DWORD saved[kMaxPages] = {};
     int pages = 0;
     bool wasExec = false;
@@ -587,7 +587,7 @@ void ScanBytes(const Region& r, const uint8_t* pattern, const char* mask, size_t
     if (!pattern || !mask || len == 0 || r.size < len || !r.readable) return;
     // Overlap of len-1 so a match crossing a chunk boundary is still found.
     const size_t overlap = len - 1;
-    ForEachChunk(r, overlap, [&](const uint8_t* buf, size_t chunkLen, bool last) {
+    ForEachChunk(r, overlap, [&](const uint8_t* buf, size_t chunkLen, size_t off, bool last) {
         if (hits.size() >= maxHits) return;
         if (chunkLen < len) return;
         size_t scanCount = chunkLen - len + 1;
@@ -608,7 +608,7 @@ void ScanBytes(const Region& r, const uint8_t* pattern, const char* mask, size_t
                     break;
                 }
             }
-            if (ok) hits.push_back(r.base + i);
+            if (ok) hits.push_back(r.base + off + i);
         }
     });
 }
@@ -633,7 +633,7 @@ void FindFloatRuns(const Region& r, const float* values, const float* tols, int 
     if (r.size < runBytes) return;
     // Starts are 4-byte aligned; overlap keeps runs crossing a chunk boundary.
     const size_t overlap = runBytes - sizeof(float);
-    ForEachChunk(r, overlap, [&](const uint8_t* buf, size_t chunkLen, bool last) {
+    ForEachChunk(r, overlap, [&](const uint8_t* buf, size_t chunkLen, size_t off, bool last) {
         if (hits.size() >= maxHits) return;
         if (chunkLen < runBytes) return;
         const size_t scanCount = chunkLen - runBytes + 1;  // inclusive of the last start
@@ -657,7 +657,7 @@ void FindFloatRuns(const Region& r, const float* values, const float* tols, int 
                     break;
                 }
             }
-            if (ok) hits.push_back(r.base + i);
+            if (ok) hits.push_back(r.base + off + i);
         }
     });
 }
@@ -667,7 +667,7 @@ void CollectRipRelativeRefs(const Region& code, uintptr_t tableLo, uintptr_t tab
     if (!code.readable || !code.executable || tableHi <= tableLo) return;
     constexpr size_t kMaxInsn = 16;
     const size_t overlap = kMaxInsn - 1;
-    ForEachChunk(code, overlap, [&](const uint8_t* buf, size_t chunkLen, bool last) {
+    ForEachChunk(code, overlap, [&](const uint8_t* buf, size_t chunkLen, size_t off, bool last) {
         if (refs.size() >= maxHits) return;
         size_t limit = chunkLen;
         if (!last) {
@@ -681,7 +681,7 @@ void CollectRipRelativeRefs(const Region& code, uintptr_t tableLo, uintptr_t tab
             if (!DecodeRipMem(buf + i, avail, dispOff, insnLen)) continue;
             int32_t disp = 0;
             std::memcpy(&disp, buf + i + dispOff, sizeof(disp));
-            const uintptr_t insnAddr = code.base + i;
+            const uintptr_t insnAddr = code.base + off + i;
             const int64_t t = static_cast<int64_t>(insnAddr) + static_cast<int64_t>(insnLen) +
                               static_cast<int64_t>(disp);
             if (t <= 0) continue;

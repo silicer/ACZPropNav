@@ -552,6 +552,31 @@ void TestWriteSafety() {
               "page-crossing write landed correct bytes in the second page");
         VirtualFree(two, 0, MEM_RELEASE);
     }
+
+    // REGRESSION: kMaxTransfer (64 KiB) spans up to 17 unaligned 4 KiB pages; the
+    // old kMaxPages = 8 limit rejected >32 KiB writes silently.
+    {
+        const size_t bigPages = 12;
+        uint8_t* big = static_cast<uint8_t*>(
+            VirtualAlloc(nullptr, page * bigPages, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        Check(big != nullptr, "VirtualAlloc for 12-page write test");
+        if (big) {
+            const size_t writeLen = page * 10;
+            std::vector<uint8_t> payload(writeLen, 0xA5u);
+            payload[0] = 0x5Au;
+            payload[writeLen - 1] = 0x5Bu;
+            DWORD oldRo = 0;
+            VirtualProtect(big, page * bigPages, PAGE_READONLY, &oldRo);
+            const bool okBig = acz::mem::WriteBytes(reinterpret_cast<uintptr_t>(big + 0x100),
+                                                    payload.data(), payload.size());
+            Check(okBig, "WriteBytes spans >8 pages (40 KiB, 11 pages)");
+            std::vector<uint8_t> readBack(writeLen, 0);
+            const bool okRead = acz::mem::ReadBytes(reinterpret_cast<uintptr_t>(big + 0x100),
+                                                   readBack.data(), readBack.size());
+            Check(okRead && readBack == payload, "11-page write reads back identically");
+            VirtualFree(big, 0, MEM_RELEASE);
+        }
+    }
 }
 
 void TestScanBytes() {
@@ -588,6 +613,33 @@ void TestScanBytes() {
     acz::mem::ScanBytes(r, pattern, "xx??", sizeof(pattern), wild, 8);
     Check(!wild.empty(), "wildcard mask matches");
     VirtualFree(pages, 0, MEM_RELEASE);
+
+    // REGRESSION: ForEachChunk drops chunk offset => >256 KiB scans used to return
+    // addresses wrapped into the first 256 KiB chunk.
+    const size_t bigSize = 600 * 1024;
+    uint8_t* big = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, bigSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Check(big != nullptr, "VirtualAlloc(600 KiB) for multi-chunk ScanBytes");
+    if (big) {
+        std::memset(big, 0, bigSize);
+        const uint8_t pat1[8] = {0x9A, 0xBC, 0xDE, 0xF1, 0x23, 0x45, 0x67, 0x89};
+        const uint8_t pat2[8] = {0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE};
+        const size_t off1 = 0x45000;      // cleanly inside chunk 1 (>256 KiB)
+        const size_t off2 = 0x40000 - 3;  // straddles the 256 KiB chunk boundary
+        std::memcpy(big + off1, pat1, sizeof(pat1));
+        std::memcpy(big + off2, pat2, sizeof(pat2));
+
+        const acz::mem::Region rBig = MakeManualRegion(reinterpret_cast<uintptr_t>(big), bigSize);
+        std::vector<uintptr_t> h1, h2;
+        acz::mem::ScanBytes(rBig, pat1, "xxxxxxxx", sizeof(pat1), h1, 8);
+        acz::mem::ScanBytes(rBig, pat2, "xxxxxxxx", sizeof(pat2), h2, 8);
+        const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(big);
+        Check(h1.size() == 1 && h1[0] == baseAddr + off1,
+              "multi-chunk ScanBytes (>256 KiB) preserves chunk offset");
+        Check(h2.size() == 1 && h2[0] == baseAddr + off2,
+              "multi-chunk ScanBytes finds pattern straddling 256 KiB boundary at exact address");
+        VirtualFree(big, 0, MEM_RELEASE);
+    }
 }
 
 void TestFindFloatRuns() {
@@ -613,6 +665,25 @@ void TestFindFloatRuns() {
     std::vector<uintptr_t> runHits;
     acz::mem::FindFloatRuns(r, twoValues, twoTols, 2, runHits, 8);
     Check(runHits.empty(), "no false 2-element run for the non-adjacent synthetic layout");
+
+    // REGRESSION: FindFloatRuns beyond 256 KiB must report exact offset, not wrapped.
+    const size_t bigSize = 600 * 1024;
+    uint8_t* big = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, bigSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Check(big != nullptr, "VirtualAlloc(600 KiB) for multi-chunk FindFloatRuns");
+    if (big) {
+        std::memset(big, 0, bigSize);
+        const float pair[2] = {12345.25f, 67890.5f};
+        const float pairTols[2] = {0.01f, 0.01f};
+        const size_t off = 0x50000;
+        std::memcpy(big + off, pair, sizeof(pair));
+        const acz::mem::Region rBig = MakeManualRegion(reinterpret_cast<uintptr_t>(big), bigSize);
+        std::vector<uintptr_t> bigHits;
+        acz::mem::FindFloatRuns(rBig, pair, pairTols, 2, bigHits, 8);
+        Check(bigHits.size() == 1 && bigHits[0] == reinterpret_cast<uintptr_t>(big) + off,
+              "multi-chunk FindFloatRuns (>256 KiB) preserves chunk offset");
+        VirtualFree(big, 0, MEM_RELEASE);
+    }
 }
 
 void TestScanAll() {
@@ -661,6 +732,33 @@ void TestRipRelativeRefs() {
     std::vector<CodeRefSite> none;
     FindCodeReferences(g_tableBase, g_tableBase + kStride * 3, none, 256);
     Check(none.empty(), "no code references to the synthetic heap table");
+
+    // REGRESSION: CollectRipRelativeRefs beyond 256 KiB must compute target and insnAddr with chunk offset.
+    const size_t bigSize = 600 * 1024;
+    uint8_t* big = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, bigSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    Check(big != nullptr, "VirtualAlloc(600 KiB) for multi-chunk CollectRipRelativeRefs");
+    if (big) {
+        std::memset(big, 0xCC, bigSize);
+        const size_t insnOff = 0x50000;
+        const size_t targetOff = 0x50100;
+        // 48 8B 05 <disp32>  (mov rax, [rip + disp32]); len = 7, target = insnOff + 7 + disp32
+        const int32_t disp = static_cast<int32_t>(targetOff - (insnOff + 7));
+        big[insnOff + 0] = 0x48;
+        big[insnOff + 1] = 0x8B;
+        big[insnOff + 2] = 0x05;
+        std::memcpy(big + insnOff + 3, &disp, sizeof(disp));
+
+        acz::mem::Region rBig = MakeManualRegion(reinterpret_cast<uintptr_t>(big), bigSize);
+        rBig.executable = true;
+        const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(big);
+        std::vector<uintptr_t> bigRefs;
+        acz::mem::CollectRipRelativeRefs(rBig, baseAddr + targetOff, baseAddr + targetOff + 16,
+                                         bigRefs, 16);
+        Check(bigRefs.size() == 1 && bigRefs[0] == baseAddr + insnOff,
+              "multi-chunk CollectRipRelativeRefs (>256 KiB) returns exact instruction address");
+        VirtualFree(big, 0, MEM_RELEASE);
+    }
 }
 
 // ---- discovery -------------------------------------------------------------

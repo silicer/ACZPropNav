@@ -17,8 +17,8 @@
 | 加载器 / 安装 / 卸载 / 日志 | ✅ 完成（安装=手工复制 DLL，见 §2） |
 | **特殊武器（QAAM/SAAM/XLAA/XMAA/XAGM）比例引导** | ✅ 真机验证（`exe+0x90510` 积分器钩子；QAAM 6 发全命中） |
 | **普通标准导弹（MSL）比例引导** | ✅ 真机验证（`FUN_14013ECA0` 后置钩子） |
-| 离线测试 | ✅ 全绿：`pnsim` 69 条断言（本机可跑）+ `initest`/`memtest`/`hooktest`/`hwwatchtest`/`smoke`（Windows PE） |
-| 朝向接管（让弹体模型跟着 PN 方向转） | ⚠️ 代码在、**默认全程关闭**：旋转矢量幅值约定未定（§7） |
+| 离线测试 | ✅ 全绿：`pnsim` 89 条断言（本机可跑）+ `initest`/`memtest`/`hooktest`/`hwwatchtest`/`smoke`（Windows PE） |
+| 朝向接管（让弹体模型跟着 PN 方向转） | ⚠️ 代码已基于 `fwd0` 重构标定，待下一次真机实测确认（§7） |
 
 历史上的"普通 MSL 未完成"早已解决；当年**如何**找到 `0x13ECA0` 的过程只留在
 git 历史里，结论在 §3 与 `docs/MSL_PN.md`。
@@ -226,13 +226,13 @@ ACZero\
 
 ## 7. 仍未接入 / 仍开放的（明确说清楚）
 
-* **朝向接管（Step 1B）默认全程关闭。** 位置修正是对的、弹道是对的；把槽的姿态按 PN
-  方向旋转这一步，卡在 `FUN_1402036D0`（RVA `0x2036D0`，rotvec → 欧拉角）的**幅值约定**
-  上：命令转 0.575°，四个变体却转出 9.9/11.0/9.9/11.0°（比值 17–19），说明我们塞进去的
-  弧度制轴角不是它期望的东西。运行时自动标定因此 `ok=0` 并**静默关闭**朝向写入
-  （只影响**弹体视觉朝向**，不影响弹道）。日志里会打
-  `MSLPN: STEP1B orientation calibration: … ok=<0|1>` 与 command/variants 角度比值；
-  比值若稳定为常数，就是只差一个缩放。
+* **朝向接管（Step 1B）已定位并重构标定逻辑，待下一次真机实测确认。**
+  此前日志显示"命令转 `0.575°`，四个变体却转出 `9.9/11.0/9.9/11.0°`"（看似倍率错了 17–19 倍），
+  实则是 **基准比较对象错位**：`base` 与 `achieved` 用了速度方向 `vGameDir`（与矩阵轴 `fwd0`
+  存在 ~`10.45°` 固有夹角），所以 `(11.0 - 9.9)/2 = 0.55° ≈ 0.575°`，rotvec 幅值原本就近似 1:1 弧度！
+  重构后的 `CalibAttempt` + `EvaluateCalib` 改用 0.25 rad 合成扰动在草稿缓冲区测量相对 `fwd0` 的变化、
+  对行主序（`axis=3..5`）使用转置匹配的 `WorldToLocalForAxis`，并增加 zero-rotvec 零漂检查与倍率守卫；
+  如实机仍出现 `ok=0`，`MSLPN: STEP1B` 行新增的 `initOff` / `zeroDrift` 字段可直接判定根因。
 * **`slot+0x10` 到底是三段欧拉角还是四元数，历史文档互相矛盾。** 代码按**欧拉角**实现
   且 `ok=0`，所以这条分歧目前**不影响**已验证可用的配置。判定方法同上：`ok=1` 说明欧拉角
   理解正确；`ok=0` 就需要重新查。附带分歧：积分是 `+= speed*forward` 还是
@@ -556,3 +556,13 @@ fi
 
 **教训**：注释里的单位也是断言。`20 m/frame == 1200 m/s` 这句注释从写下那天就是错的，
 而它让代码看起来"合理"，于是连续两轮评审都没质疑它，直到有人去核对日志里的原始坐标。
+
+---
+
+### §16.10 全仓代码审查与集中修复（dev，89 条 `pnsim` 断言）
+
+完整审查并按高 → 中 → 低优先级（含 Step 1B 标定线索）一次性修复了以下问题并补齐回归测试：
+
+1. **高**：`mem.cpp::ForEachChunk` 漏传分块偏移 `off`（>256 KiB 扫描结果回绕到首块）；`msl_pn.cpp` `MaxHomingAngle = 360` 被拒且 `(180,360)` 余弦回绕；`log.cpp` 主日志按 `kMainCap` 自尾截断导致每行重写 500 KiB 死循环；`patcher.cpp` 积分器/环探测 thunk 先挂钩后写地址的 `call 0` 竞态及全局 trampoline 晚发布；`OnMissileSlotUpdated`（`0x90510`）热路径堆分配/写磁盘/`64` 槽写满停摆/`IsMissileSlot` 无重验重用风险；`mod.cpp` `AczAddonInit` 与 `ModThread` 对 `g_host.gameDir` 的数据竞争。
+2. **中**：`msl_pn.cpp` 对缓存朝向的 30° `vGameDir` 阈值截断 PN 提前量且导引头视场用了滞后 `vGameDir`（改用 `slot+0x38/+0x40/owner/pos` 检测行复用并用 `dir` 判 cone）；目标速度缓存同帧重复 EMA 与首帧 0 偏置；`ComputePn` 增加 `vc <= 0` 回退纯追踪保护并修正 `pnsim` `(k4)` 符号；`TerminalZone * 5.12f` 与详细日志单位修正；特武路径对齐 `180 °/s` 默认/`0` 纯追踪/`!hwWatch`/扩宽高速与长程阈值/看门狗重装清理；`config.cpp` 为 `[vanilla]` 单独放宽量程免被钳位到 `0..1`/`120`；`discovery.cpp` 支持负相对偏移并修复 `ValidateAgainstModel` 返回值。
+3. **低 + Step 1B**：Step 1B 标定改为基于 `fwd0` 与 `targetFwd` 并支持 `axis=3..5` 局部坐标变换；`hook.cpp` 补 `ImmZ(!rexW)`、`0F 38/3A` 长度校验、`0F` 保守白名单与 `ud0`/`ud1` 终结指令、`AllocNear(requireNear)`；代理 DLL 补冷路径懒解析 thunk；`build.sh`/`Makefile` 修复错误传递与缺失目标；文档同步至 **89** 条 `pnsim` 断言。

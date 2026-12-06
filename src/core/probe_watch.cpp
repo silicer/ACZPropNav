@@ -159,7 +159,10 @@ volatile LONG64 g_allocCalls = 0;
 
 void* WaitTramp(PVOID volatile* slot) {
     void* t = *slot;
-    for (int i = 0; i < 100 && t == nullptr; ++i) ::SwitchToThread();
+    for (int i = 0; i < 100 && t == nullptr; ++i) {
+        ::SwitchToThread();
+        t = *slot;
+    }
     while (t == nullptr) {
         ::SwitchToThread();
         t = *slot;
@@ -840,15 +843,13 @@ bool ProbeWatch::InstallAllocHook() {
     }
     hook::InstallResult ir;
     std::string why;
-    void* tramp = nullptr;
     if (!hook::Install(reinterpret_cast<void*>(target), reinterpret_cast<void*>(&WatchAllocDetour),
-                       &tramp, ir, &why)) {
+                       const_cast<void**>(&g_allocTramp), ir, &why)) {
         if (hookTries_ == 1) {
             L().Key("PROBE-B: alloc hook refused: %s", why.c_str());
         }
         return false;
     }
-    ::InterlockedExchangePointer(&g_allocTramp, tramp);
     hookResult_ = ir;
     hookTarget_ = reinterpret_cast<void*>(target);
     hookInstalled_ = true;

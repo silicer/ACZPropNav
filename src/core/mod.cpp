@@ -36,9 +36,22 @@ struct HostInfo {
 };
 
 HostInfo g_host;
+SRWLOCK g_hostLock = SRWLOCK_INIT;
+HANDLE g_hostInitEvent = nullptr;
 
-void HostLog(const char* text) {
-    if (g_host.logFn) g_host.logFn("[ACZPropNav] %s", text);
+HANDLE EnsureHostInitEvent() {
+    HANDLE ev = ::InterlockedCompareExchangePointer(
+        reinterpret_cast<PVOID volatile*>(&g_hostInitEvent), nullptr, nullptr);
+    if (ev != nullptr) return ev;
+    HANDLE created = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (created == nullptr) return nullptr;
+    HANDLE prev = ::InterlockedCompareExchangePointer(
+        reinterpret_cast<PVOID volatile*>(&g_hostInitEvent), created, nullptr);
+    if (prev != nullptr) {
+        ::CloseHandle(created);
+        return prev;
+    }
+    return created;
 }
 
 std::wstring ModuleDirectory() {
@@ -75,14 +88,18 @@ bool FileExists(const std::wstring& path) {
 //   2. <folder of ACZPropNav.dll>\ACZPropNav.ini  (our own proxy)
 //   3. <game dir>\ACZPropNav.ini
 std::wstring PickIniPath(const std::wstring& dllDir) {
-    if (!g_host.gameDir.empty()) {
-        const std::wstring mods = Join(Join(g_host.gameDir, L"mods"), L"ACZPropNav.ini");
+    std::wstring hostGameDir;
+    ::AcquireSRWLockShared(&g_hostLock);
+    hostGameDir = g_host.gameDir;
+    ::ReleaseSRWLockShared(&g_hostLock);
+    if (!hostGameDir.empty()) {
+        const std::wstring mods = Join(Join(hostGameDir, L"mods"), L"ACZPropNav.ini");
         if (FileExists(mods)) return mods;
     }
     const std::wstring besideDll = Join(dllDir, L"ACZPropNav.ini");
     if (FileExists(besideDll)) return besideDll;
-    if (!g_host.gameDir.empty()) {
-        const std::wstring inGameDir = Join(g_host.gameDir, L"ACZPropNav.ini");
+    if (!hostGameDir.empty()) {
+        const std::wstring inGameDir = Join(hostGameDir, L"ACZPropNav.ini");
         if (FileExists(inGameDir)) return inGameDir;
     }
     return besideDll;
@@ -91,6 +108,13 @@ std::wstring PickIniPath(const std::wstring& dllDir) {
 DWORD WINAPI ModThread(LPVOID) {
     // Discovery can scan a lot of memory; never compete with the game's threads.
     ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+
+    // Wait briefly for AczCoreRun / AczAddonInit so g_host.gameDir is published
+    // before INI path resolution when loaded by the community version.dll loader.
+    HANDLE initEv = ::InterlockedCompareExchangePointer(
+        reinterpret_cast<PVOID volatile*>(&g_hostInitEvent), nullptr, nullptr);
+    if (initEv != nullptr) ::WaitForSingleObject(initEv, 150);
+    if (g_stop) return 0;
 
     const std::wstring dir = ModuleDirectory();
     if (dir.empty()) return 0;
@@ -124,7 +148,6 @@ DWORD WINAPI ModThread(LPVOID) {
     if (!cfg.warnings.empty()) {
         for (const auto& w : cfg.warnings) acz::L().Warn("INI: %s", w.c_str());
     }
-    cfg.Sanitize();
     if (cfg.runtime.dryRun) acz::L().Warn("DryRun=1: 不会写入任何游戏内存 / no memory writes");
     if (cfg.runtime.probe) acz::L().Warn("Probe=1: 会把诊断写入 ACZPropNav.key.log");
 
@@ -165,6 +188,7 @@ DWORD WINAPI ModThread(LPVOID) {
 }
 
 void StartOnce() {
+    EnsureHostInitEvent();
     if (::InterlockedCompareExchange(&g_started, 1, 0) != 0) return;
     // The handle is deliberately KEPT (not closed here): DllMain's
     // DLL_PROCESS_DETACH branch waits on it and then closes it. Closing it here
@@ -177,7 +201,10 @@ void StartOnce() {
 
 } // namespace
 
-extern "C" __declspec(dllexport) void AczCoreRun(void) { StartOnce(); }
+extern "C" __declspec(dllexport) void AczCoreRun(void) {
+    StartOnce();
+    if (HANDLE ev = EnsureHostInitEvent()) ::SetEvent(ev);
+}
 
 // Community mod-loader entry point (version.dll preloader -> ACZero\mods\*.dll).
 // Proven ABI: int AczAddonInit(void* hostCtx), one RCX argument.
@@ -185,12 +212,12 @@ extern "C" __declspec(dllexport) void AczCoreRun(void) { StartOnce(); }
 extern "C" __declspec(dllexport) int AczAddonInit(void* hostCtx) {
     if (hostCtx) {
         const uintptr_t ctx = reinterpret_cast<uintptr_t>(hostCtx);
+        wchar_t buf[512] = {};
         wchar_t* dirPtr = nullptr;
         if (acz::mem::IsReadable(ctx + 0x08, sizeof(dirPtr)) &&
             acz::mem::Read<wchar_t*>(ctx + 0x08, dirPtr) && dirPtr &&
             acz::mem::IsReadable(reinterpret_cast<uintptr_t>(dirPtr), sizeof(wchar_t))) {
             // Bounded copy: a mis-reported pointer must not walk off the map.
-            wchar_t buf[512] = {};
             for (int i = 0; i < 511; ++i) {
                 wchar_t ch = 0;
                 if (!acz::mem::Read<wchar_t>(reinterpret_cast<uintptr_t>(dirPtr) + i * sizeof(wchar_t), ch))
@@ -198,24 +225,36 @@ extern "C" __declspec(dllexport) int AczAddonInit(void* hostCtx) {
                 if (ch == 0) break;
                 buf[i] = ch;
             }
-            if (buf[0]) g_host.gameDir = buf;
         }
         uintptr_t base = 0;
-        if (acz::mem::Read<uintptr_t>(ctx + 0x10, base)) g_host.exeBase = base;
+        const bool haveBase = acz::mem::Read<uintptr_t>(ctx + 0x10, base);
         void* logPtr = nullptr;
-        if (acz::mem::IsReadable(ctx + 0x28, sizeof(logPtr)) &&
-            acz::mem::Read<void*>(ctx + 0x28, logPtr) && logPtr) {
-            g_host.logFn = reinterpret_cast<void (*)(const char*, ...)>(logPtr);
+        const bool haveLog = acz::mem::IsReadable(ctx + 0x28, sizeof(logPtr)) &&
+                             acz::mem::Read<void*>(ctx + 0x28, logPtr) && logPtr;
+
+        void (*logCopy)(const char*, ...) = nullptr;
+        std::wstring dirCopy;
+        uintptr_t baseCopy = 0;
+        ::AcquireSRWLockExclusive(&g_hostLock);
+        if (buf[0]) g_host.gameDir = buf;
+        if (haveBase) g_host.exeBase = base;
+        if (haveLog) g_host.logFn = reinterpret_cast<void (*)(const char*, ...)>(logPtr);
+        logCopy = g_host.logFn;
+        dirCopy = g_host.gameDir;
+        baseCopy = g_host.exeBase;
+        ::ReleaseSRWLockExclusive(&g_hostLock);
+
+        if (logCopy) {
+            char line[512];
+            std::snprintf(line, sizeof(line),
+                          "addon init: gameDir=%s exeBase=0x%llX hostLog=yes",
+                          acz::WideToUtf8(dirCopy).c_str(),
+                          static_cast<unsigned long long>(baseCopy));
+            logCopy("[ACZPropNav] %s", line);
         }
-        char line[512];
-        std::snprintf(line, sizeof(line),
-                      "addon init: gameDir=%s exeBase=0x%llX hostLog=%s",
-                      acz::WideToUtf8(g_host.gameDir).c_str(),
-                      static_cast<unsigned long long>(g_host.exeBase),
-                      g_host.logFn ? "yes" : "no");
-        HostLog(line);
     }
     StartOnce();
+    if (HANDLE ev = EnsureHostInitEvent()) ::SetEvent(ev);
     return 1;
 }
 
@@ -227,6 +266,10 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID lpvReserved) {
             break;
         case DLL_PROCESS_DETACH:
             g_stop = 1;
+            if (HANDLE ev = ::InterlockedCompareExchangePointer(
+                    reinterpret_cast<PVOID volatile*>(&g_hostInitEvent), nullptr, nullptr)) {
+                ::SetEvent(ev);
+            }
             // lpvReserved != nullptr means the PROCESS is terminating, not that
             // someone called FreeLibrary. In that case every other thread is already
             // being torn down and we hold the loader lock: waiting there is a classic
@@ -235,6 +278,9 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID lpvReserved) {
             if (lpvReserved == nullptr) {
                 if (g_thread) ::WaitForSingleObject(g_thread, 3000);
                 if (g_thread) { ::CloseHandle(g_thread); g_thread = nullptr; }
+                HANDLE ev = ::InterlockedExchangePointer(
+                    reinterpret_cast<PVOID volatile*>(&g_hostInitEvent), nullptr);
+                if (ev) ::CloseHandle(ev);
             }
             break;
         default:

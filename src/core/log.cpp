@@ -65,14 +65,17 @@ struct FileLog {
     bool RotateKeepTail(DWORD keep, const char* header) {
         if (h == INVALID_HANDLE_VALUE) return false;
         if (size <= cap) return true;
-        const DWORD tail = (size > keep) ? keep : size;
-        std::string buf(tail, '\0');
-        LARGE_INTEGER pos{};
-        pos.QuadPart = static_cast<LONGLONG>(size) - static_cast<LONGLONG>(tail);
-        if (!::SetFilePointerEx(h, pos, nullptr, FILE_BEGIN)) return false;
-        DWORD got = 0;
-        if (!::ReadFile(h, &buf[0], tail, &got, nullptr)) return false;
-        buf.resize(got);
+        std::string buf;
+        if (keep > 0) {
+            const DWORD tail = (size > keep) ? keep : size;
+            buf.resize(tail, '\0');
+            LARGE_INTEGER pos{};
+            pos.QuadPart = static_cast<LONGLONG>(size) - static_cast<LONGLONG>(tail);
+            if (!::SetFilePointerEx(h, pos, nullptr, FILE_BEGIN)) return false;
+            DWORD got = 0;
+            if (!::ReadFile(h, &buf[0], tail, &got, nullptr)) return false;
+            buf.resize(got);
+        }
         ::CloseHandle(h);
         h = INVALID_HANDLE_VALUE;
         h = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -80,7 +83,7 @@ struct FileLog {
         if (h == INVALID_HANDLE_VALUE) return false;
         size = 0;
         if (header) Append(header, std::strlen(header));
-        Append(buf.data(), buf.size());
+        if (!buf.empty()) Append(buf.data(), buf.size());
         LARGE_INTEGER endPos{};
         endPos.QuadPart = size;
         ::SetFilePointerEx(h, endPos, nullptr, FILE_BEGIN);
@@ -150,7 +153,7 @@ void VWrite(int dest, const char* prefix, const char* fmt, va_list ap) {
     ::EnterCriticalSection(&st.cs);
     if (dest & 1) {
         AppendLine(st.mainLog, line);
-        RotateIfNeeded(st.mainLog, kMainCap);
+        RotateIfNeeded(st.mainLog, 0);
     }
     if (dest & 2) {
         AppendLine(st.keyLog, line);

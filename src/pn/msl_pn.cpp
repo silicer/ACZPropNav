@@ -84,13 +84,8 @@ inline float BitsF(LONG v) {
 // ---- state shared between Patcher (Tick) and the game thread (detour) --------
 struct TargetCacheEntry {
     uint32_t key = 0xFFFFFFFFu;  // (tObj << 8) | tPart
-    uint32_t frame = 0;          // frame the cached position was sampled
     uint32_t lastFrame = 0;      // frame this entry was last used (LRU eviction)
-    Vec3 pos;
-    Vec3 vel;        // per-frame target velocity (raw, this frame)
-    Vec3 velSmooth;  // low-pass smoothed target velocity (used for the lead)
-    bool velSmoothValid = false;
-    bool valid = false;
+    msl_steer::TargetVelState velState;
 };
 
 struct SlotCacheEntry {
@@ -100,11 +95,20 @@ struct SlotCacheEntry {
     // owner-keyed entry collided between the two live slots: the first slot read the
     // second's `dir` as its guidance basis while the second was permanently
     // non-continuous ("fast circling" of one of two missiles, 2026-10-27 report).
-    // The frame-continuity guard handles a row being re-used by a later missile.
+    // Reuse detection checks slot identity/continuity fields (owner, trail handle,
+    // traveled distance, position prediction) rather than angle vs vanilla vGameDir.
     uint32_t key = 0xFFFFFFFFu;  // slot row index i (0..15)
     uint32_t frame = 0;
     Vec3 dir;                  // unit heading WE commanded last frame (guidance basis)
+    Vec3 lastWrittenPos;       // position after our previous frame write
     float amountSmooth = 0.f;  // low-passed effective lead factor
+    float lastDist = 0.f;      // slot+0x38 traveled distance
+    uint16_t trailHandle = 0;  // slot+0x40 trail handle
+    uint8_t owner = 0xFF;
+    uint8_t ownerPart = 0xFF;
+    bool hasPos = false;
+    bool hasDist = false;
+    bool hasTrail = false;
     bool valid = false;
 };
 
@@ -134,15 +138,18 @@ struct CalibLog {
     volatile LONG ready = 0;
     volatile LONG logged = 0;
     volatile LONG axis = -1;     // best forward-axis candidate, -1 none
+    volatile LONG axisSign = 1;  // +1 or -1 sign of forward axis vs heading
     volatile LONG variant = -1;  // winning rotvec variant, -1 none
     volatile LONG ok = 0;
-    volatile LONG baseBits = 0;  // dot(heading, d) of the deciding attempt
+    volatile LONG baseBits = 0;       // dot(fwd0, targetFwd) of the deciding attempt
+    volatile LONG initOffBits = 0;    // angle(heading, fwd0) rad before rotation
+    volatile LONG zeroDriftBits = 0;  // angle(fwd0, zeroRotFwd) rad
     volatile LONG s0 = 0, s1 = 0, s2 = 0, s3 = 0;   // variant scores (float bits)
     volatile LONG a0 = 0, a1 = 0, a2 = 0, a3 = 0;   // variant ACHIEVED turn angle (float bits)
-    volatile LONG reqBits = 0;                      // commanded turn angle (float bits)
+    volatile LONG reqBits = 0;                      // probe rotation angle (float bits)
     volatile LONG axisDot[6] = {};                   // six axis candidate dots (float bits)
     volatile LONG attempts = 0;
-    volatile LONG tooSmall = 0;   // frames skipped because the commanded turn was tiny
+    volatile LONG tooSmall = 0;   // frames skipped (turn too small or near identity)
     // raw heading / desired direction of the last attempt, for the failure log
     volatile LONG hx = 0, hy = 0, hz = 0;
     volatile LONG dx = 0, dy = 0, dz = 0;
@@ -152,6 +159,8 @@ struct CalibLog {
 // that produces no corrections shows exactly what we resolved (target pair, part
 // flag byte, and the two positions) instead of leaving it to guesswork.
 struct TgtDebug {
+    volatile LONG ready = 0;
+    volatile LONG logged = 0;
     volatile LONG tObj = 0, tPart = 0, partFlags = 0;
     volatile LONG px = 0, py = 0, pz = 0;
     volatile LONG tx = 0, ty = 0, tz = 0;
@@ -233,6 +242,7 @@ struct State {
 
     // Step 2 lambda statistics (micro-rad/frame, for the summary)
     volatile LONG64 lambdaSumMicro = 0;  // sum of |lambdaDot| in micro-rad/frame
+    volatile LONG64 lambdaSamples = 0;   // samples in the current summary window
     volatile LONG lambdaMaxMicro = 0;
 
     // guidance-liveness watchdog (Tick side only)
@@ -275,8 +285,8 @@ TargetCacheEntry* CacheFind(uint32_t key) {
     TargetCacheEntry* lru = nullptr;
     for (int i = 0; i < kTargetCache; ++i) {
         TargetCacheEntry& e = g.cache[i];
-        if (e.valid && e.key == key) return &e;
-        if (!e.valid) {
+        if (e.velState.valid && e.key == key) return &e;
+        if (!e.velState.valid) {
             if (freeEntry == nullptr) freeEntry = &e;
         } else if (lru == nullptr || e.lastFrame < lru->lastFrame) {
             // A big mission can easily have more than kTargetCache distinct
@@ -289,13 +299,9 @@ TargetCacheEntry* CacheFind(uint32_t key) {
     }
     if (freeEntry == nullptr) freeEntry = lru;   // table full: recycle the stalest entry
     if (freeEntry != nullptr) {
-        freeEntry->valid = false;  // no previous position yet
+        *freeEntry = TargetCacheEntry();
         freeEntry->key = key;
-        freeEntry->frame = 0;
         freeEntry->lastFrame = g.frameId;
-        freeEntry->vel = Vec3();
-        freeEntry->velSmooth = Vec3();
-        freeEntry->velSmoothValid = false;
         return freeEntry;
     }
     return nullptr;
@@ -309,10 +315,8 @@ SlotCacheEntry* SlotCacheFind(uint32_t key) {
         if (!e.valid && freeEntry == nullptr) freeEntry = &e;
     }
     if (freeEntry != nullptr) {
-        freeEntry->valid = false;  // no previous heading yet
+        *freeEntry = SlotCacheEntry();
         freeEntry->key = key;
-        freeEntry->frame = 0;
-        freeEntry->dir = Vec3();
         return freeEntry;
     }
     return nullptr;
@@ -369,14 +373,16 @@ bool EnsureHelpers() {
     return g.helpersOk;
 }
 
-// Orientation-convention calibration, retried until the commanded turn is large
-// enough to be distinguishable.  Runs on scratch Euler copies only (never writes a
+enum class CalibStatus { Ok, Skip, Fail };
+
+// Orientation-convention calibration on scratch Euler copies only (never writes a
 // live missile) and publishes the deciding attempt for Tick to log.
 //
-// Step-1B bug being fixed here: the old code calibrated once, on the first
-// correction, which could be a ~0.6 deg turn - all variant scores were then
-// indistinguishable, orientation was disabled permanently and nothing retried.
-bool CalibAttempt(uintptr_t slot, const Vec3& heading, const Vec3& d) {
+// Evaluates each rotvec variant against the matrix's own pre-rotation axis `fwd0`
+// (and `targetFwd = RotateByRotVec(fwd0, probeWorld)`), removing any static offset
+// between `vGameDir` and `fwd0`, and tests with a 0.25 rad synthetic probe once the
+// world and local probe axes diverge.
+CalibStatus CalibAttempt(uintptr_t slot, const Vec3& heading, const Vec3& d) {
     CalibLog& lg = g.calibLog;
     lg.attempts = g.calibAttempts;
     lg.tooSmall = g.calibTooSmall;
@@ -390,18 +396,15 @@ bool CalibAttempt(uintptr_t slot, const Vec3& heading, const Vec3& d) {
         lg.axis = -1;
         lg.variant = -1;
         lg.ok = 0;
-        return false;
+        return CalibStatus::Fail;
     }
     float euler[4] = {};
-    if (!mem::ReadBytes(slot + 0x10, euler, sizeof(euler))) return false;
+    if (!mem::ReadBytes(slot + 0x10, euler, sizeof(euler))) return CalibStatus::Skip;
     float mat[16] = {};
     CallEulerToMatrix(mat, euler);
 
     // Six forward-axis candidates: 0..2 = row-major columns, 3..5 = rows.
-    // NOTE: the game integrates position along MINUS the quat-derived axis, so the
-    // correct candidate usually has a NEGATIVE dot with the motion direction.  Match
-    // on |dot| and carry the sign into the scoring below (v1 calibration bug: the best
-    // candidate was missed because only positive dots were considered).
+    // Match on |dot| and carry the sign into `fwd0`.
     float axisDots[6] = {-2.f, -2.f, -2.f, -2.f, -2.f, -2.f};
     int axis = -1;
     float bestAbsDot = -2.f;
@@ -417,61 +420,80 @@ bool CalibAttempt(uintptr_t slot, const Vec3& heading, const Vec3& d) {
             axisSign = (axisDots[c] >= 0.f) ? 1.f : -1.f;
         }
     }
-    const float base = Dot(heading, d);
-    lg.baseBits = FBits(base);
-    lg.reqBits = FBits(AngleBetween(heading, d));
     for (int c = 0; c < 6; ++c) lg.axisDot[c] = FBits(axisDots[c]);
     lg.axis = axis;
+    lg.axisSign = (axisSign >= 0.f) ? 1 : -1;
     if (axis < 0 || bestAbsDot < 0.5f) {
         lg.variant = -1;
         lg.ok = 0;
-        return false;  // retry: matrix convention not recognisable at this sample
+        return CalibStatus::Skip;
+    }
+    Vec3 fwd0;
+    if (!Normalize(msl_steer::MatrixAxis(mat, axis), fwd0)) return CalibStatus::Skip;
+    fwd0 = fwd0 * axisSign;
+    lg.initOffBits = FBits(AngleBetween(heading, fwd0));
+
+    const Vec3 worldDir = msl_steer::RotVecFromTo(heading, d, 1.57079632679f);
+    Vec3 turnAxis;
+    if (!Normalize(worldDir, turnAxis)) return CalibStatus::Skip;
+    const Vec3 probeWorld = turnAxis * 0.25f;
+    const Vec3 probeLocal = msl_steer::WorldToLocalForAxis(mat, axis, probeWorld);
+    if (AngleBetween(probeWorld, probeLocal) < 0.20f) {
+        // Near-identity attitude: world and local frames coincide; wait for turn/roll.
+        return CalibStatus::Skip;
     }
 
-    const Vec3 world = msl_steer::RotVecFromTo(heading, d, 1.57079632679f);
-    float scores[4] = {-2.f, -2.f, -2.f, -2.f};
-    float achieved[4] = {0.f, 0.f, 0.f, 0.f};
-    for (int v = 0; v < 4; ++v) {
-        Vec3 rv = world;
-        if (v >= 2) rv = msl_steer::WorldToLocal(mat, rv);
-        if (v == 1 || v == 3) rv = rv * -1.f;
-        if (!(Length(rv) > 1e-6f)) {
-            scores[v] = base;
-            continue;
+    // Zero-rotvec sanity check: must preserve `fwd0`.
+    Vec3 zeroFwd;
+    bool hasZeroFwd = false;
+    {
+        float outZ[4] = {euler[0], euler[1], euler[2], euler[3]};
+        const float zeroRv[3] = {0.f, 0.f, 0.f};
+        CallRotateEuler(outZ, euler, zeroRv);
+        float matZ[16] = {};
+        CallEulerToMatrix(matZ, outZ);
+        if (Normalize(msl_steer::MatrixAxis(matZ, axis), zeroFwd)) {
+            zeroFwd = zeroFwd * axisSign;
+            hasZeroFwd = true;
         }
+    }
+
+    Vec3 variantFwd[4];
+    bool variantOk[4] = {false, false, false, false};
+    for (int v = 0; v < 4; ++v) {
+        Vec3 rv = (v >= 2) ? probeLocal : probeWorld;
+        if (v == 1 || v == 3) rv = rv * -1.f;
         float outE[4] = {euler[0], euler[1], euler[2], euler[3]};
         const float rvv[3] = {rv.x, rv.y, rv.z};
         CallRotateEuler(outE, euler, rvv);
         float mat2[16] = {};
         CallEulerToMatrix(mat2, outE);
         Vec3 fwd;
-        if (!Normalize(msl_steer::MatrixAxis(mat2, axis), fwd)) continue;
-        scores[v] = Dot(fwd * axisSign, d);
-        // How far did this variant actually rotate the forward axis? If this is much
-        // larger than the commanded turn, the rotvec magnitude convention is wrong
-        // (e.g. axis-angle vs delta-euler), which is exactly what a live run showed:
-        // a 5.7 deg command produced 18-23 deg of change in every variant.
-        achieved[v] = AngleBetween(heading, fwd * axisSign);
+        if (Normalize(msl_steer::MatrixAxis(mat2, axis), fwd)) {
+            variantFwd[v] = fwd * axisSign;
+            variantOk[v] = true;
+        }
     }
-    int best = 0;
-    for (int v = 1; v < 4; ++v) {
-        if (scores[v] > scores[best]) best = v;
-    }
-    lg.variant = best;
-    lg.s0 = FBits(scores[0]);
-    lg.s1 = FBits(scores[1]);
-    lg.s2 = FBits(scores[2]);
-    lg.s3 = FBits(scores[3]);
-    lg.a0 = FBits(achieved[0]);
-    lg.a1 = FBits(achieved[1]);
-    lg.a2 = FBits(achieved[2]);
-    lg.a3 = FBits(achieved[3]);
-    const bool ok = (scores[best] > base + 1e-4f);
-    lg.ok = ok ? 1 : 0;
-    if (!ok) return false;  // retry: not distinguishable at this commanded angle
+
+    const msl_steer::CalibEval ev =
+        msl_steer::EvaluateCalib(fwd0, probeWorld, variantFwd, variantOk, zeroFwd, hasZeroFwd);
+    lg.baseBits = FBits(ev.base);
+    lg.reqBits = FBits(ev.expectedMove);
+    lg.zeroDriftBits = FBits(ev.zeroDrift);
+    lg.variant = ev.best;
+    lg.s0 = FBits(ev.scores[0]);
+    lg.s1 = FBits(ev.scores[1]);
+    lg.s2 = FBits(ev.scores[2]);
+    lg.s3 = FBits(ev.scores[3]);
+    lg.a0 = FBits(ev.achieved[0]);
+    lg.a1 = FBits(ev.achieved[1]);
+    lg.a2 = FBits(ev.achieved[2]);
+    lg.a3 = FBits(ev.achieved[3]);
+    lg.ok = ev.ok ? 1 : 0;
+    if (!ev.ok) return CalibStatus::Fail;
     g.calibAxis = axis;
-    g.calibVariant = best;
-    return true;
+    g.calibVariant = ev.best;
+    return CalibStatus::Ok;
 }
 
 void PublishCalibration(bool ok) {
@@ -482,46 +504,31 @@ void PublishCalibration(bool ok) {
     ::InterlockedExchange(&lg.ready, 1);
 }
 
-// Called once per frame until calibrated.  Only attempts when the commanded turn is
-// meaningful (> 0.02 rad); gives up (orientation disabled, position steering still
-// active) after 60 attempts or 6 s.
+// Called once per frame until calibrated; gives up (orientation disabled, position
+// steering still active) after 60 usable attempts.
 void CalibrateTick(uintptr_t slot, const Vec3& heading, const Vec3& d, double now) {
     if (g.calibDone) return;
     if (g.calibStart == 0.0) g.calibStart = now;
-    // A distinguishing sample needs a REAL heading change: a live run showed the old
-    // 0.02 rad (1.15 deg) gate accepting ~5.7 deg samples and burning all 60 attempts
-    // on them. At that magnitude every one of the four rotation conventions scores
-    // 0.92..0.95 against the target while simply NOT rotating scores 0.995, so all
-    // variants look "worse than doing nothing" and the calibration can never pass
-    // (observed: ok=0, attempts=60, tooSmall=52).
-    //
-    // Snapping the gate up to a big angle is not an option either: the per-frame turn
-    // is clamped by MaxRotationAngle/fps (~1.5 deg at 90 deg/s), so no single frame
-    // ever produces a large heading change. Instead we accumulate frames: keep testing
-    // on every frame but only spend the attempt budget once the commanded turn has
-    // converged (consecutive frames agree), which is when the sample is stable and the
-    // variants are maximally separated.
     const float dTheta = AngleBetween(heading, d);
     if (dTheta > 0.0005f) {
-        ++g.calibAttempts;
-        if (CalibAttempt(slot, heading, d)) {
-            g.calibDone = true;
-            g.calibOk = true;
+        const CalibStatus st = CalibAttempt(slot, heading, d);
+        if (st == CalibStatus::Skip) {
+            ::InterlockedIncrement(&g.calibTooSmall);
             g.calibLog.tooSmall = g.calibTooSmall;
-            PublishCalibration(true);
-            return;
+        } else {
+            ++g.calibAttempts;
+            if (st == CalibStatus::Ok) {
+                g.calibDone = true;
+                g.calibOk = true;
+                g.calibLog.tooSmall = g.calibTooSmall;
+                PublishCalibration(true);
+                return;
+            }
         }
     } else {
         ::InterlockedIncrement(&g.calibTooSmall);
         g.calibLog.tooSmall = g.calibTooSmall;
     }
-    // Give up only after real OPPORTUNITIES, not on a wall clock. The old rule
-    // ("6 s from the first frame with a live slot") disabled the Euler takeover for
-    // the whole session whenever the first launches happened to be head-on (heading
-    // error <= 0.02 rad): those frames are counted as tooSmall, so 6 s could elapse
-    // with zero usable samples and the calibration would never be retried. Now the
-    // attempt budget is what limits us, and a period with no live missiles resets
-    // the clock so a later launch gets a fresh chance.
     if (g.calibAttempts >= 60) {
         g.calibDone = true;
         g.calibOk = false;
@@ -529,7 +536,6 @@ void CalibrateTick(uintptr_t slot, const Vec3& heading, const Vec3& d, double no
         g.calibVariant = -1;
         PublishCalibration(false);
     } else if ((now - g.calibStart) > 6.0) {
-        // No usable opportunity yet - restart the window instead of giving up.
         g.calibStart = now;
     }
 }
@@ -543,7 +549,7 @@ void SyncOrientation(uintptr_t slot, const Vec3& heading, const Vec3& d) {
     if (g.calibVariant >= 2) {
         float mat[16] = {};
         CallEulerToMatrix(mat, euler);
-        rv = msl_steer::WorldToLocal(mat, rv);
+        rv = msl_steer::WorldToLocalForAxis(mat, g.calibAxis, rv);
     }
     if (g.calibVariant == 1 || g.calibVariant == 3) rv = rv * -1.f;
     if (!(Length(rv) > 1e-6f)) return;
@@ -720,66 +726,22 @@ void Apply(void* ctrl) {
                 dbg.tx = FBits(T.x);
                 dbg.ty = FBits(T.y);
                 dbg.tz = FBits(T.z);
+                ::InterlockedExchange(&dbg.ready, 1);
             }
         }
 
         // Target velocity: position difference between two adjacent game frames,
-        // then low-pass filtered.  The raw per-frame difference is noisy whenever the
-        // target's own update and our hook land on different frames; that noise made
-        // the missile twitch.  Implausible values (position discontinuity) are clamped.
+        // low-pass filtered once per frame.
         Vec3 Vt;
         const uint32_t tKey = (static_cast<uint32_t>(tObj) << 8) | static_cast<uint32_t>(tPart);
         TargetCacheEntry* te = CacheFind(tKey);
         if (te != nullptr) {
-            te->lastFrame = g.frameId;   // LRU bookkeeping (eviction when the table fills)
-            if (te->frame == g.frameId) {
-                Vt = te->vel;
-            } else if (te->valid && te->frame + 1 == g.frameId) {
-                Vt = T - te->pos;
-                te->vel = Vt;
-                te->pos = T;
-                te->frame = g.frameId;
-            } else {
-                // first sighting (or a gap > 1 frame): velocity unknown this frame
-                Vt = Vec3();
-                te->vel = Vt;
-                te->pos = T;
-                te->frame = g.frameId;
-                te->valid = true;
-            }
-            // A mission restart or a recycled object slot makes the target position
-            // jump discontinuously; a real aircraft cannot. Tell them apart by the
-            // step length.
-            //
-            // UNITS: Vt is a per-frame displacement in the game's POSITION UNITS, the
-            // same unit as the slot positions (see the file header of msl_steer.h -
-            // 1 m == 5.12 units). The old bound here was `20.f` with a comment calling
-            // it "20 m/frame == 1200 m/s", which conflated the two: 20 units/frame is
-            // only ~234 m/s, so EVERY target faster than that tripped the clamp every
-            // frame, lost its true speed, and had its EMA history reset each time
-            // (velSmoothValid was cleared). Bound below is expressed in the honest
-            // unit: 1200 m/s at 60 fps == 20 m/frame == 102.4 units/frame.
+            te->lastFrame = g.frameId;
             constexpr float kPosUnitsPerMetre = 5.12f;
-            constexpr float kMaxTargetSpeedMps = 1200.f;   // generous; no aircraft is this fast
-            constexpr float kMaxTargetStep =
-                kMaxTargetSpeedMps / 60.f * kPosUnitsPerMetre;   // ~102.4 units/frame
-            Vec3 step;
-            if (!msl_steer::SanitizeTargetStep(Vt, kMaxTargetStep, step)) {
-                // Teleport or a non-finite sample: the direction of a jump says nothing
-                // about where the target is heading, so treat velocity as UNKNOWN for
-                // this frame rather than a clamped (still teleport-pointing) vector.
-                // Drop the smoothed history too, or one jump keeps biasing the lead
-                // point for the next several frames through the EMA.
-                step = Vec3();
-                te->velSmoothValid = false;
-            }
-            Vt = step;
-            if (te->velSmoothValid) {
-                Vt = te->velSmooth * 0.6f + Vt * 0.4f;
-            } else {
-                te->velSmoothValid = true;
-            }
-            te->velSmooth = Vt;
+            constexpr float kMaxTargetSpeedMps = 1200.f;
+            const float fps = (g.gameFps > 1.f && g.gameFps < 1000.f) ? g.gameFps : 60.f;
+            const float kMaxTargetStep = kMaxTargetSpeedMps / fps * kPosUnitsPerMetre;
+            Vt = msl_steer::UpdateTargetVel(te->velState, g.frameId, T, kMaxTargetStep);
         }
 
         // .wpb record sanity: data_off at P-0x10 and type 2 (missile). Keeps the
@@ -790,47 +752,27 @@ void Apply(void* ctrl) {
         uint8_t type = 0;
         if (!mem::Read<uint32_t>(P - 0x10, dataOff) || dataOff != 0x10u) continue;
         if (!mem::Read<uint8_t>(P + 0x48, type) || type != 2u) continue;
-        // NOTE: P+0x44 (speed, m/s) is deliberately NOT read any more. The per-frame
-        // turn budget comes from the engine's fps constant instead (see above), which
-        // avoids mixing position units with m/s - the bug that inflated the budget 3x.
-        // Seeker cone: P+0x4A is startAng, the game's own per-frame half-angle
-        // (verified in FUN_14013ECA0: cos(startAng) against forward . LOS, so 90 means
-        // a 180-degree total field of view).  A configured MaxHomingAngle overrides it.
-        // Without this gate the mod would steer toward targets the vanilla seeker had
-        // already refused, i.e. missiles that can never lose lock.
-        float coneHalfDeg = 90.f;
+        float vanillaStartAng = 90.f;
         {
             uint8_t startAng = 0;
             if (mem::Read<uint8_t>(P + 0x4A, startAng) && startAng > 0 && startAng <= 180) {
-                coneHalfDeg = static_cast<float>(startAng);
+                vanillaStartAng = static_cast<float>(startAng);
             }
         }
-        if (fs->maxHomingAngle) {
-            const float configured = *fs->maxHomingAngle;
-            if (configured > 0.1f && configured < 359.9f) coneHalfDeg = configured;
-        }
+        const float coneHalfDeg = msl_steer::ResolveConeHalfDeg(
+            vanillaStartAng, fs->maxHomingAngle.has_value(), fs->maxHomingAngle.value_or(0.f));
 
         Vec3 p;
         if (!mem::ReadVec3(slot + 0x00, p)) continue;
 
-        // Two per-slot vectors matter:
-        //   vGame  = the displacement the game actually applied to the position this
-        //            frame (p - position we wrote last frame) -> used for the correction;
-        //   vBasis = our own persistent steering direction (the displacement we wrote
-        //            last frame), so the PN rotation accumulates instead of resetting
-        //            to the game's own heading every frame.
-        //
-        // Slot-cache key = the slot ROW index.  Keying it by the owner (obj,part) was
-        // wrong: the launcher writes slot+0x44/0x45 from part+0x234/0x235 of the fire
-        // record's part, i.e. every missile of one aircraft shares the pair
-        // (playerIdx, rootPart).  With two live slots in one Apply() the pair collided:
-        // the first slot inherited the second's `dir` (wrong guidance basis, growing
-        // heading error) while the second was always non-continuous - the "one of two
-        // missiles overshoots and circles" bug (reported 2026-10-27).  A row index is
-        // unique per live missile; the frame-continuity guard covers row re-use.
+        float slotDist = 0.f;
+        const bool haveDist = mem::Read<float>(slot + 0x38, slotDist);
+        uint16_t slotTrail = 0;
+        const bool haveTrail = mem::Read<uint16_t>(slot + 0x40, slotTrail);
+
         const uint32_t sKey = static_cast<uint32_t>(i);
         SlotCacheEntry* se = SlotCacheFind(sKey);
-        const bool continuous = (se != nullptr) && se->valid && se->frame + 1 == g.frameId;
+        bool continuous = (se != nullptr) && se->valid && se->frame + 1 == g.frameId;
 
         // Diagnostic: count how often two live slots share one owner (obj,part) pair
         // in this Apply call.  >0 proves the two-missile owner collision existed in
@@ -870,26 +812,52 @@ void Apply(void* ctrl) {
             continue;
         }
 
-        // Guidance basis: the heading WE commanded last frame (dir cache), scaled to
-        // the game's step. First sample of a slot starts from the game's own heading.
-        //
-        // The frame-adjacency guard alone is not enough. A slot ROW can be reused one
-        // frame after the previous missile died (rows slide 0..15), and if the cached
-        // `dir` belonged to that dead missile it can be tens of degrees away from the
-        // direction the game is actually flying. The correction below translates the
-        // missile by (vNew - vGame), so a stale basis would teleport it by up to
-        // 2*|vGame| in one frame. Only trust the cache when it still roughly agrees
-        // with the game's own heading; otherwise fall back to vGameDir.
+        // Detect row reuse via lifecycle / continuity fields instead of a 30-deg angle
+        // threshold against lagging vanilla vGameDir (which truncated legitimate PN lead
+        // whenever Euler orientation sync was disabled or lagging).
         Vec3 dir = vGameDir;
         if (continuous) {
+            bool reused = false;
+            if (owner != se->owner || ownerPart != se->ownerPart) reused = true;
+            if (haveTrail && se->hasTrail && slotTrail != se->trailHandle) reused = true;
+            if (haveDist && se->hasDist && slotDist + 1e-3f < se->lastDist) reused = true;
+            if (se->hasPos) {
+                const float posErr = Length(p - (se->lastWrittenPos + vGame));
+                const float maxErr = (3.0f * vLen > 20.f) ? (3.0f * vLen) : 20.f;
+                if (!std::isfinite(posErr) || posErr > maxErr) reused = true;
+            }
             Vec3 cached;
-            if (Normalize(se->dir, cached) && Dot(cached, vGameDir) > 0.866f) {  // < 30 deg
+            if (!reused && Normalize(se->dir, cached)) {
                 dir = cached;
             } else {
+                continuous = false;
                 ::InterlockedIncrement64(&g.staleDirResets);
             }
         }
         const Vec3 vBasis = dir * vLen;
+
+        auto updateSlotCache = [&](const Vec3& savedDir, const Vec3& savedPos) {
+            if (se == nullptr) return;
+            se->frame = g.frameId;
+            se->dir = savedDir;
+            se->lastWrittenPos = savedPos;
+            se->hasPos = true;
+            if (haveDist) {
+                se->lastDist = slotDist;
+                se->hasDist = true;
+            } else {
+                se->hasDist = false;
+            }
+            if (haveTrail) {
+                se->trailHandle = slotTrail;
+                se->hasTrail = true;
+            } else {
+                se->hasTrail = false;
+            }
+            se->owner = owner;
+            se->ownerPart = ownerPart;
+            se->valid = true;
+        };
 
         // STEP 2: true lambda-dot proportional navigation, blended with a one-frame
         // pure-pursuit demand by HomingForesightAmount (0 = pure pursuit, 1 = PN with
@@ -919,10 +887,11 @@ void Apply(void* ctrl) {
             continue;
         }
         ::InterlockedIncrement64(&g.computed);
-        // Lambda statistics for the summary: micro-rad/frame sum and max.
+        // Lambda statistics for the summary: micro-rad/frame sum, sample count and max.
         {
             const LONG64 micro = static_cast<LONG64>(out.lambdaDot * 1.0e6f);
             ::InterlockedExchangeAdd64(&g.lambdaSumMicro, micro);
+            ::InterlockedIncrement64(&g.lambdaSamples);
             for (;;) {
                 const LONG cur = g.lambdaMaxMicro;
                 if (micro <= static_cast<LONG64>(cur)) break;
@@ -958,70 +927,22 @@ void Apply(void* ctrl) {
         const Vec3 pNew = p + (out.vNew - vGame);
 
         if (g.dryRun) {
-            if (se != nullptr) {
-                // Nothing is written, so the missile keeps flying the GAME's heading.
-                // Caching dUnit here would make the next frame's guidance basis a
-                // direction that was never actually flown.
-                se->frame = g.frameId;
-                se->dir = vGameDir;
-                se->valid = true;
-            }
+            updateSlotCache(vGameDir, p);
             continue;  // compute + log only
         }
 
-    // Terminal hand-back (opt-in, [runtime] TerminalZone, default 0 = off).
-    //
-    // When this was introduced (2026-10-27) it was hard-coded to 30 m to stop one
-    // of two simultaneously fired missiles from "orbiting the impact point".  That
-    // symptom was actually the owner-keyed slot cache collision (fixed separately:
-    // the cache is now keyed by the slot ROW index), and its *visible* effect was a
-    // wrong guidance basis, not a terminal-phase singularity - see docs/MSL_PN.md.
-    //
-    // A 972-geometry closed-loop sweep over the shipped ComputePn shows that
-    // handing the last 30 m back to the game changes no outcome at all (identical
-    // hit rate, identical closest approach), because:
-    //   * ComputePn's rmin guard already floors r^2 at max(2 frames of travel, 25 m),
-    //     which for a 16.7 m/frame MSL is 33.3 m - i.e. the guard engages slightly
-    //     BEFORE the old 30 m hand-back ever did, so lambda-dot is bounded either way;
-    //   * the rate limit (MaxRotationAngle x dt) bounds the achievable turn radius to
-    //     |v|/omega (~318 m at the 180 deg/s default), so a tight orbit around a
-    //     point 30 m away is geometrically impossible.
-    // So PN now owns the entire flight.  TerminalZone > 0 restores the old
-    // behaviour for A/B comparison; it is a diagnostic knob, not a fix.
-    const float terminalZone = g.terminalZone;
-    if (terminalZone > 0.f && out.range < terminalZone) {
-            if (se != nullptr) {
-                // Vanilla guidance owns the heading inside the zone, so remember what
-                // the game actually flew rather than our unused PN command.
-                se->frame = g.frameId;
-                se->dir = vGameDir;
-                se->valid = true;
-            }
+        const float terminalZone = g.terminalZone;
+        if (terminalZone > 0.f && out.range < terminalZone * 5.12f) {
+            updateSlotCache(vGameDir, p);
             ::InterlockedIncrement64(&g.quietTerminal);
             continue;
         }
 
-        // Seeker cone gate: if the target has fallen outside the seeker's field of
-        // view, do NOT steer this frame - that is the mechanic that lets a fast
-        // crossing target actually escape. The slot cache is still updated with the
-        // game's own heading so a target drifting back into the cone resumes PN
-        // cleanly rather than inheriting a stale commanded direction.
-        {
-            Vec3 uLos, uFwd;
-            bool inCone = true;
-            if (Normalize(T - p, uLos) && Normalize(vGame, uFwd)) {
-                const float cosCone = std::cos(DegToRad(coneHalfDeg));
-                inCone = (Dot(uFwd, uLos) >= cosCone);
-            }
-            if (!inCone) {
-                ::InterlockedIncrement64(&g.outOfCone);
-                if (se != nullptr) {
-                    se->frame = g.frameId;
-                    se->dir = vGameDir;
-                    se->valid = true;
-                }
-                continue;
-            }
+        // Seeker cone gate checked against the missile's actual PN heading `dir`.
+        if (!msl_steer::InSeekerCone(dir, T - p, coneHalfDeg)) {
+            ::InterlockedIncrement64(&g.outOfCone);
+            updateSlotCache(vGameDir, p);
+            continue;
         }
 
         if (!mem::WriteVec3(slot + 0x00, pNew)) {
@@ -1035,11 +956,7 @@ void Apply(void* ctrl) {
         // Step 1B: take over the slot orientation (Euler at slot+0x10..0x18) so the
         // game's next integration and the visual heading follow the PN heading.
         if (g.calibOk) SyncOrientation(slot, vGameDir, dUnit);
-        if (se != nullptr) {
-            se->frame = g.frameId;
-            se->dir = dUnit;
-            se->valid = true;
-        }
+        updateSlotCache(dUnit, pNew);
         ::InterlockedIncrement64(&g.applied);
     }
 }
@@ -1054,13 +971,12 @@ bool InstallHook() {
     }
     hook::InstallResult ir;
     std::string why;
-    void* tramp = nullptr;
     if (!hook::Install(reinterpret_cast<void*>(target),
-                       reinterpret_cast<void*>(&MslPnDetour), &tramp, ir, &why)) {
+                       reinterpret_cast<void*>(&MslPnDetour),
+                       const_cast<void**>(&g_tramp), ir, &why)) {
         L().Info("MSLPN: hook refused by the engine: %s", why.c_str());
         return false;
     }
-    ::InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&g_tramp), tramp);
     g.install = ir;
     g.target = reinterpret_cast<void*>(target);
     L().Info("MSLPN: HOOK exe+0x%X installed (stole %d byte(s), %s) - pos-based PN on the live "
@@ -1072,11 +988,13 @@ bool InstallHook() {
 void LogSummary() {
     const LONG maxMilli = ::InterlockedExchange(&g.maxCorrMilliDeg, 0);
     const LONG64 lambdaSum = ::InterlockedExchange64(&g.lambdaSumMicro, 0);
+    const LONG64 lambdaCount = ::InterlockedExchange64(&g.lambdaSamples, 0);
     const LONG lambdaMax = ::InterlockedExchange(&g.lambdaMaxMicro, 0);
     const LONG64 pnCount = g.computed;
     const double lambdaMeanMrad =
-        (pnCount > 0) ? (static_cast<double>(lambdaSum) / static_cast<double>(pnCount)) / 1000.0
-                      : 0.0;
+        (lambdaCount > 0)
+            ? (static_cast<double>(lambdaSum) / static_cast<double>(lambdaCount)) / 1000.0
+            : 0.0;
     const double lambdaMaxMrad = static_cast<double>(lambdaMax) / 1000.0;
     L().Key("MSLPN: calls=%lld slots=%lld player=%lld enemy=%lld computed=%lld applied=%lld "
             "badTarget=%lld (tobj=%lld arr=%lld obj=%lld parts=%lld partRd=%lld) "
@@ -1111,11 +1029,14 @@ void DrainCalib() {
     const bool ok = (lg.ok == 1);
     float dots[6] = {0, 0, 0, 0, 0, 0};
     for (int i = 0; i < 6; ++i) dots[i] = BitsF(lg.axisDot[i]);
-    L().Key("MSLPN: STEP1B orientation calibration: axis=%ld (0..2 row-major columns, 3..5 "
-            "rows) variant=%ld (0 world, 1 -world, 2 local, 3 -local) ok=%d attempts=%ld "
-            "tooSmall=%ld base=%.9g scores=[%.9g %.9g %.9g %.9g]",
-            static_cast<long>(lg.axis), static_cast<long>(lg.variant), ok ? 1 : 0,
+    L().Key("MSLPN: STEP1B orientation calibration: axis=%ld sign=%+ld (0..2 cols, 3..5 rows) "
+            "variant=%ld (0 world, 1 -world, 2 local, 3 -local) ok=%d attempts=%ld "
+            "tooSmall=%ld initOff=%.2fdeg zeroDrift=%.3fdeg base=%.9g scores=[%.9g %.9g %.9g %.9g]",
+            static_cast<long>(lg.axis), static_cast<long>(lg.axisSign),
+            static_cast<long>(lg.variant), ok ? 1 : 0,
             static_cast<long>(lg.attempts), static_cast<long>(lg.tooSmall),
+            static_cast<double>(BitsF(lg.initOffBits)) * 57.29577951308232,
+            static_cast<double>(BitsF(lg.zeroDriftBits)) * 57.29577951308232,
             static_cast<double>(BitsF(lg.baseBits)), static_cast<double>(BitsF(lg.s0)),
             static_cast<double>(BitsF(lg.s1)), static_cast<double>(BitsF(lg.s2)),
             static_cast<double>(BitsF(lg.s3)));
@@ -1179,16 +1100,16 @@ void DrainDetails() {
         // the old hard-coded "N=4" (which lied as soon as someone set PnGain).
         L().Key("MSLPN: steer tObj=%ld tPart=%ld amount=%.2f N=%.2f |R|=%.0fm "
                 "|lambda|=%.6f rad/f losErr=%.2fdeg turn=%.2fdeg limit=%.2fdeg pursuit=%.5f pn=%.5f "
-                "|v|=%.4f m/frame vNew=(%.4f %.4f %.4f)",
+                "|v|=%.2f m/frame vNew=(%.4f %.4f %.4f)",
                 static_cast<long>(d.tObj), static_cast<long>(d.tPart),
                 static_cast<double>(amount), static_cast<double>(g.pnGain),
-                static_cast<double>(range),
+                static_cast<double>(range / 5.12f),
                 static_cast<double>(lambda),
                 static_cast<double>(theta * 57.29577951308232f),
                 static_cast<double>(turn * 57.29577951308232f),
                 static_cast<double>(thetaMax * 57.29577951308232f),
                 static_cast<double>(omegaP), static_cast<double>(omegaPn),
-                static_cast<double>(speed), static_cast<double>(x), static_cast<double>(y),
+                static_cast<double>(speed / 5.12f), static_cast<double>(x), static_cast<double>(y),
                 static_cast<double>(z));
     }
 }
@@ -1268,6 +1189,7 @@ void Configure(const Config& cfg, uintptr_t exeBase) {
     g.calibTooSmall = 0;
     g.calibStart = 0.0;
     g.lambdaSumMicro = 0;
+    g.lambdaSamples = 0;
     g.lambdaMaxMicro = 0;
     g.slotKeyCollisions = 0;
     g.quietTerminal = 0;
@@ -1309,7 +1231,7 @@ void Configure(const Config& cfg, uintptr_t exeBase) {
             "(ctrl+0x6EC, 60 in this build) - no position-unit conversion needed");
     L().Info("MSLPN: ctrl = world weapon manager (world+0x6A130), 16 slots ctrl+0x158+i*0x58, "
             "mask ctrl+0x6E8; steering writes slot+0x00..0x08 (position, w stays 1.0) only, "
-            "missile velocity measured from our own per-slot position cache");
+            "vGame read from slot+0x20, guidance basis from per-slot heading cache");
     if (!g.playerFs || !g.playerFs->homingForesightAmount) {
         L().Info("MSLPN: [player] msl has no HomingForesightAmount - player missiles keep vanilla "
                 "guidance");
@@ -1339,24 +1261,25 @@ void Tick() {
     }
     DrainCalib();
     DrainDetails();
-    if (g.tgtDbgWritten > 0 && ::InterlockedCompareExchange(&g.tgtDbgLogged, 1, 0) == 0) {
-        const LONG n = (g.tgtDbgWritten > kTgtDebug) ? kTgtDebug : g.tgtDbgWritten;
-        L().Key("MSLPN: target debug (first %d resolved player targets; flags=byte[part+0x1F8]):",
-                static_cast<int>(n));
-        for (LONG i = 0; i < n; ++i) {
-            const TgtDebug& d = g.tgtDbg[i];
-            L().Key("MSLPN:   tObj=%d tPart=%d flags=0x%02X partPos=(%.1f %.1f %.1f) "
-                    "targetPos=(%.1f %.1f %.1f)",
-                    static_cast<int>(d.tObj), static_cast<int>(d.tPart),
-                    static_cast<int>(d.partFlags), static_cast<double>(BitsF(d.px)),
-                    static_cast<double>(BitsF(d.py)), static_cast<double>(BitsF(d.pz)),
-                    static_cast<double>(BitsF(d.tx)), static_cast<double>(BitsF(d.ty)),
-                    static_cast<double>(BitsF(d.tz)));
+    for (int i = 0; i < kTgtDebug; ++i) {
+        TgtDebug& d = g.tgtDbg[i];
+        if (d.ready == 0 || d.logged == 1) continue;
+        d.logged = 1;
+        if (::InterlockedCompareExchange(&g.tgtDbgLogged, 1, 0) == 0) {
+            L().Key("MSLPN: target debug (first %d resolved player targets; flags=byte[part+0x1F8]):",
+                    kTgtDebug);
         }
-        if (g.tgtDbgWritten > kTgtDebug) {
-            L().Key("MSLPN: target debug overflow (%lld more resolved targets)",
-                    static_cast<long long>(g.tgtDbgWritten - kTgtDebug));
-        }
+        L().Key("MSLPN:   tObj=%d tPart=%d flags=0x%02X partPos=(%.1f %.1f %.1f) "
+                "targetPos=(%.1f %.1f %.1f)",
+                static_cast<int>(d.tObj), static_cast<int>(d.tPart),
+                static_cast<int>(d.partFlags), static_cast<double>(BitsF(d.px)),
+                static_cast<double>(BitsF(d.py)), static_cast<double>(BitsF(d.pz)),
+                static_cast<double>(BitsF(d.tx)), static_cast<double>(BitsF(d.ty)),
+                static_cast<double>(BitsF(d.tz)));
+    }
+    if (g.tgtDbgWritten > kTgtDebug && ::InterlockedCompareExchange(&g.tgtDbgLogged, 2, 1) == 1) {
+        L().Key("MSLPN: target debug overflow (%lld more resolved targets)",
+                static_cast<long long>(g.tgtDbgWritten - kTgtDebug));
     }
     if (g.hooked) GuidanceWatchdog(now);
     // One-shot warning if the game calls the guidance faster than the frame heuristic

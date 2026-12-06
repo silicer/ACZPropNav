@@ -37,16 +37,20 @@ extern "C" void* g_slotO104 = nullptr;
 extern "C" void* g_slotO108 = nullptr;
 extern "C" void* g_slotO109 = nullptr;
 
+extern "C" __attribute__((used, noinline)) void* AczResolveXInputOrdinal(
+    void* volatile* slot, unsigned int ordinal) {
+    return aczproxy::ExportCached(slot, static_cast<WORD>(ordinal), nullptr);
+}
+
 // ---------------------------------------------------------------------------
 // Ordinal-only forwarder thunk.
 //
-// `jmp [rip+slot]` would clobber nothing, but a null slot would crash, so the
-// thunk tests the slot first. rax is caller-saved and never an argument
-// register on Win64, therefore the argument registers (rcx/rdx/r8/r9, xmm0-3)
-// and the shadow space reach the real function untouched. If the real export
-// cannot be resolved we return ERROR_DEVICE_NOT_CONNECTED instead of exploding.
+// Fast path checks `*slot` using only caller-saved %rax so all register/stack
+// arguments reach the real DLL untouched via tail jump. If the slot is not yet
+// primed, the cold path preserves volatile argument registers (rcx..r9, xmm0..3)
+// across a 16-byte-aligned call to AczResolveXInputOrdinal and then tail-jumps.
 // ---------------------------------------------------------------------------
-#define ACZ_XINPUT_ORDINAL_THUNK(fnname, slot)                                       \
+#define ACZ_XINPUT_ORDINAL_THUNK(fnname, slot, ord)                                  \
     extern "C" __attribute__((naked, noinline)) void fnname(void) {                  \
         __asm__ __volatile__(                                                        \
             "mov " #slot "(%rip), %rax\n\t"                                          \
@@ -54,17 +58,42 @@ extern "C" void* g_slotO109 = nullptr;
             "je 1f\n\t"                                                              \
             "jmp *%rax\n\t"                                                          \
             "1:\n\t"                                                                 \
+            "sub $0x88, %rsp\n\t"                                                    \
+            "mov %rcx, 0x20(%rsp)\n\t"                                               \
+            "mov %rdx, 0x28(%rsp)\n\t"                                               \
+            "mov %r8,  0x30(%rsp)\n\t"                                               \
+            "mov %r9,  0x38(%rsp)\n\t"                                               \
+            "movdqu %xmm0, 0x40(%rsp)\n\t"                                           \
+            "movdqu %xmm1, 0x50(%rsp)\n\t"                                           \
+            "movdqu %xmm2, 0x60(%rsp)\n\t"                                           \
+            "movdqu %xmm3, 0x70(%rsp)\n\t"                                           \
+            "lea " #slot "(%rip), %rcx\n\t"                                          \
+            "mov $" #ord ", %edx\n\t"                                                \
+            "call AczResolveXInputOrdinal\n\t"                                       \
+            "movdqu 0x40(%rsp), %xmm0\n\t"                                           \
+            "movdqu 0x50(%rsp), %xmm1\n\t"                                           \
+            "movdqu 0x60(%rsp), %xmm2\n\t"                                           \
+            "movdqu 0x70(%rsp), %xmm3\n\t"                                           \
+            "mov 0x20(%rsp), %rcx\n\t"                                               \
+            "mov 0x28(%rsp), %rdx\n\t"                                               \
+            "mov 0x30(%rsp), %r8\n\t"                                                \
+            "mov 0x38(%rsp), %r9\n\t"                                                \
+            "add $0x88, %rsp\n\t"                                                    \
+            "test %rax, %rax\n\t"                                                    \
+            "je 2f\n\t"                                                              \
+            "jmp *%rax\n\t"                                                          \
+            "2:\n\t"                                                                 \
             "mov $1167, %eax\n\t"                                                    \
             "ret\n\t");                                                              \
     }
 
-ACZ_XINPUT_ORDINAL_THUNK(Fwd_100, g_slotO100)
-ACZ_XINPUT_ORDINAL_THUNK(Fwd_101, g_slotO101)
-ACZ_XINPUT_ORDINAL_THUNK(Fwd_102, g_slotO102)
-ACZ_XINPUT_ORDINAL_THUNK(Fwd_103, g_slotO103)
-ACZ_XINPUT_ORDINAL_THUNK(Fwd_104, g_slotO104)
-ACZ_XINPUT_ORDINAL_THUNK(Fwd_108, g_slotO108)
-ACZ_XINPUT_ORDINAL_THUNK(Fwd_109, g_slotO109)
+ACZ_XINPUT_ORDINAL_THUNK(Fwd_100, g_slotO100, 100)
+ACZ_XINPUT_ORDINAL_THUNK(Fwd_101, g_slotO101, 101)
+ACZ_XINPUT_ORDINAL_THUNK(Fwd_102, g_slotO102, 102)
+ACZ_XINPUT_ORDINAL_THUNK(Fwd_103, g_slotO103, 103)
+ACZ_XINPUT_ORDINAL_THUNK(Fwd_104, g_slotO104, 104)
+ACZ_XINPUT_ORDINAL_THUNK(Fwd_108, g_slotO108, 108)
+ACZ_XINPUT_ORDINAL_THUNK(Fwd_109, g_slotO109, 109)
 
 // ---------------------------------------------------------------------------
 // Named exports: plain forwarders. Struct pointers are `void*` on purpose --

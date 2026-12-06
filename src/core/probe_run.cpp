@@ -226,7 +226,10 @@ volatile LONG64 g_popCalls = 0;
 // trampoline would take the game down.
 void* WaitTramp(PVOID volatile* slot) {
     void* t = *slot;
-    for (int i = 0; i < 100 && t == nullptr; ++i) ::SwitchToThread();
+    for (int i = 0; i < 100 && t == nullptr; ++i) {
+        ::SwitchToThread();
+        t = *slot;
+    }
     while (t == nullptr) {
         // The installer thread publishes within microseconds; it cannot be blocked
         // on us (it holds no lock the game needs for this).  Yield instead of
@@ -498,16 +501,14 @@ bool ProbeModel::InstallAllocHook() {
     }
     hook::InstallResult ir;
     std::string why;
-    void* tramp = nullptr;
     if (!hook::Install(reinterpret_cast<void*>(target), reinterpret_cast<void*>(&AllocDetour),
-                       &tramp, ir, &why)) {
+                       const_cast<void**>(&g_allocTramp), ir, &why)) {
         if (!allocRefusalLogged_) {
             allocRefusalLogged_ = true;
             L().Key("PROBE-A: alloc hook refused by the engine: %s", why.c_str());
         }
         return false;
     }
-    ::InterlockedExchangePointer(&g_allocTramp, tramp);
     allocInstall_ = ir;
     allocTarget_ = reinterpret_cast<void*>(target);
     L().Key("PROBE-A: HOOK exe+0x%X installed (stole %d byte(s), %s)", kRvaAllocate,
@@ -524,16 +525,14 @@ bool ProbeModel::InstallPopHook() {
     }
     hook::InstallResult ir;
     std::string why;
-    void* tramp = nullptr;
     if (!hook::Install(reinterpret_cast<void*>(target), reinterpret_cast<void*>(&PopDetour),
-                       &tramp, ir, &why)) {
+                       const_cast<void**>(&g_popTramp), ir, &why)) {
         if (!popRefusalLogged_) {
             popRefusalLogged_ = true;
             L().Key("PROBE-A: node-pop hook refused by the engine: %s", why.c_str());
         }
         return false;
     }
-    ::InterlockedExchangePointer(&g_popTramp, tramp);
     popInstall_ = ir;
     popTarget_ = reinterpret_cast<void*>(target);
     L().Key("PROBE-A: HOOK exe+0x%X installed (the jg target of exe+0x%X; stole %d byte(s), %s)",
@@ -551,16 +550,14 @@ bool ProbeModel::InstallWorldHook() {
     }
     hook::InstallResult ir;
     std::string why;
-    void* tramp = nullptr;
     if (!hook::Install(reinterpret_cast<void*>(target), reinterpret_cast<void*>(&WorldDetour),
-                       &tramp, ir, &why)) {
+                       const_cast<void**>(&g_worldTramp), ir, &why)) {
         if (!worldRefusalLogged_) {
             worldRefusalLogged_ = true;
             L().Key("PROBE-A: world-tick hook refused by the engine: %s", why.c_str());
         }
         return false;
     }
-    ::InterlockedExchangePointer(&g_worldTramp, tramp);
     worldInstall_ = ir;
     worldTarget_ = reinterpret_cast<void*>(target);
     L().Key("PROBE-A: HOOK exe+0x%X installed (per-frame world tick, rcx=world; stole %d "
