@@ -667,6 +667,7 @@ void CollectRipRelativeRefs(const Region& code, uintptr_t tableLo, uintptr_t tab
     if (!code.readable || !code.executable || tableHi <= tableLo) return;
     constexpr size_t kMaxInsn = 16;
     const size_t overlap = kMaxInsn - 1;
+    uintptr_t lastEnd = 0;
     ForEachChunk(code, overlap, [&](const uint8_t* buf, size_t chunkLen, size_t off, bool last) {
         if (refs.size() >= maxHits) return;
         size_t limit = chunkLen;
@@ -682,11 +683,16 @@ void CollectRipRelativeRefs(const Region& code, uintptr_t tableLo, uintptr_t tab
             int32_t disp = 0;
             std::memcpy(&disp, buf + i + dispOff, sizeof(disp));
             const uintptr_t insnAddr = code.base + off + i;
-            const int64_t t = static_cast<int64_t>(insnAddr) + static_cast<int64_t>(insnLen) +
-                              static_cast<int64_t>(disp);
+            const uintptr_t insnEnd = insnAddr + insnLen;
+            const int64_t t = static_cast<int64_t>(insnEnd) + static_cast<int64_t>(disp);
             if (t <= 0) continue;
             const uintptr_t target = static_cast<uintptr_t>(t);
             if (target >= tableLo && target < tableHi) {
+                // Byte-wise scanning matches both `48 8B 05 <disp32>` and its
+                // prefix-stripped suffix `8B 05 <disp32>`, which share the exact
+                // same instruction end address `insnEnd` and disp32 bytes.
+                if (insnEnd == lastEnd) continue;
+                lastEnd = insnEnd;
                 // NOTE: the header comment says "target addresses"; we return the
                 // *instruction* address instead because every consumer needs it
                 // (CodeRefSite carries both, and the hook engine patches code).

@@ -733,21 +733,27 @@ void TestRipRelativeRefs() {
     FindCodeReferences(g_tableBase, g_tableBase + kStride * 3, none, 256);
     Check(none.empty(), "no code references to the synthetic heap table");
 
-    // REGRESSION: CollectRipRelativeRefs beyond 256 KiB must compute target and insnAddr with chunk offset.
+    // REGRESSION: CollectRipRelativeRefs beyond 256 KiB (and across chunk boundaries)
+    // must compute target and insnAddr with chunk offset and suppress prefix-stripped duplicates.
     const size_t bigSize = 600 * 1024;
     uint8_t* big = static_cast<uint8_t*>(
         VirtualAlloc(nullptr, bigSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     Check(big != nullptr, "VirtualAlloc(600 KiB) for multi-chunk CollectRipRelativeRefs");
     if (big) {
         std::memset(big, 0xCC, bigSize);
-        const size_t insnOff = 0x50000;
+        const size_t boundaryOff = 0x3FFF0;  // last byte of chunk 0; suffix starts at chunk 1 i=0
+        const size_t insnOff = 0x50000;      // well past 256 KiB in chunk 1
         const size_t targetOff = 0x50100;
-        // 48 8B 05 <disp32>  (mov rax, [rip + disp32]); len = 7, target = insnOff + 7 + disp32
-        const int32_t disp = static_cast<int32_t>(targetOff - (insnOff + 7));
-        big[insnOff + 0] = 0x48;
-        big[insnOff + 1] = 0x8B;
-        big[insnOff + 2] = 0x05;
-        std::memcpy(big + insnOff + 3, &disp, sizeof(disp));
+        auto emitRipMov = [&](size_t off) {
+            // 48 8B 05 <disp32>  (mov rax, [rip + disp32]); len = 7, target = off + 7 + disp32
+            const int32_t disp = static_cast<int32_t>(targetOff - (off + 7));
+            big[off + 0] = 0x48;
+            big[off + 1] = 0x8B;
+            big[off + 2] = 0x05;
+            std::memcpy(big + off + 3, &disp, sizeof(disp));
+        };
+        emitRipMov(boundaryOff);
+        emitRipMov(insnOff);
 
         acz::mem::Region rBig = MakeManualRegion(reinterpret_cast<uintptr_t>(big), bigSize);
         rBig.executable = true;
@@ -755,8 +761,9 @@ void TestRipRelativeRefs() {
         std::vector<uintptr_t> bigRefs;
         acz::mem::CollectRipRelativeRefs(rBig, baseAddr + targetOff, baseAddr + targetOff + 16,
                                          bigRefs, 16);
-        Check(bigRefs.size() == 1 && bigRefs[0] == baseAddr + insnOff,
-              "multi-chunk CollectRipRelativeRefs (>256 KiB) returns exact instruction address");
+        Check(bigRefs.size() == 2 && bigRefs[0] == baseAddr + boundaryOff &&
+                  bigRefs[1] == baseAddr + insnOff,
+              "multi-chunk CollectRipRelativeRefs (>256 KiB + boundary) deduplicates REX prefix");
         VirtualFree(big, 0, MEM_RELEASE);
     }
 }
