@@ -47,6 +47,7 @@ release workflow keys off "a push to `main`", not off the PR mechanism.
 
 | workflow | trigger | what it does |
 |---|---|---|
+| `.github/workflows/build.yml` | push to non-`main` branches (ignoring docs) or `workflow_dispatch` | builds on native Windows (running `./build.sh test` by default), packages a flat `<kVersion>-<sha>` win64 test zip (and optional unstripped debug DLLs), and uploads workflow artifacts without tagging or publishing a Release. |
 | `.github/workflows/ci.yml` | push to `dev`; PR targeting `main` | builds on native Windows, runs the **full** offline suite, verifies the release zip builds. A second Linux job proves the cross-compile path and runs the math self-test natively. |
 | `.github/workflows/release.yml` | push to `main` (i.e. a merge) | builds + tests again (same gate), reads the version from `kVersion`, packages the zip, tags `v<version>` if absent, then creates or updates the GitHub Release with the zip attached. |
 
