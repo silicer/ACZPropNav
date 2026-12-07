@@ -80,7 +80,7 @@ run it on Windows, or let CI run it.
 
 ### What must stay green
 
-* `pnsim --selftest` — the guidance math (89 assertions). Pure, no Win32.
+* `pnsim --selftest` — the guidance math (86 assertions). Pure, no Win32.
 * `initest`, `memtest`, `hooktest`, `hwwatchtest`, `smoke` — Windows PE tests.
 * `tools/package_release.sh` must still produce a valid zip.
 

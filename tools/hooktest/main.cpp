@@ -136,7 +136,7 @@ extern "C" __attribute__((noinline)) int Detour5(int a, int b) {
 // ---------------------------------------------------------------------------
 bool Test1() {
     g_testOk = true;
-    std::printf("[1/9] hook a normal function / trampoline / Remove / re-install\n");
+    std::printf("[1/10] hook a normal function / trampoline / Remove / re-install\n");
 
     DumpBytes("Target14 prologue", AsVoid(&Target14), 16);
 
@@ -232,7 +232,7 @@ size_t CountPrivateCommitted() {
 
 bool Test2() {
     g_testOk = true;
-    std::printf("[2/9] 128 install/remove cycles, both jump encodings\n");
+    std::printf("[2/10] 128 install/remove cycles, both jump encodings\n");
 
     const int kCycles = 128;
     const size_t baseline = CountPrivateCommitted();
@@ -341,7 +341,7 @@ bool Test2() {
 // ---------------------------------------------------------------------------
 bool Test3() {
     g_testOk = true;
-    std::printf("[3/9] refusal of a RIP-relative prologue\n");
+    std::printf("[3/10] refusal of a RIP-relative prologue\n");
 
     const uint8_t* const code = static_cast<const uint8_t*>(AsVoid(&TargetRipRel));
     DumpBytes("TargetRipRel prologue", code, 8);
@@ -451,7 +451,7 @@ const LenCase kLenCases[] = {
 
 bool Test4() {
     g_testOk = true;
-    std::printf("[4/9] InstructionLength / InstructionRelocatable table\n");
+    std::printf("[4/10] InstructionLength / InstructionRelocatable table\n");
 
     int bad = 0;
     int cases = 0;
@@ -531,7 +531,7 @@ typedef DWORD(WINAPI* XInputGetStateFn)(DWORD, void*);
 
 bool Test5() {
     g_testOk = true;
-    std::printf("[5/9] proxy smoke test: XINPUT1_4.dll forwards to the real DLL\n");
+    std::printf("[5/10] proxy smoke test: XINPUT1_4.dll forwards to the real DLL\n");
 
     wchar_t exeDir[MAX_PATH] = {};
     Check(ExeDir(exeDir, MAX_PATH), "locate the test executable's directory");
@@ -640,7 +640,7 @@ bool Test5() {
 // silently installs nothing, i.e. a wasted game run.
 bool Test6() {
     g_testOk = true;
-    std::printf("[6/9] real prologues: EFF_MIS_POSDIR ring writers\n");
+    std::printf("[6/10] real prologues: EFF_MIS_POSDIR ring writers\n");
     struct Pro {
         const char* label;
         uint8_t b[24];
@@ -688,7 +688,7 @@ bool Test6() {
 // instead of a silent assumption; a game-build change is caught here, offline.
 bool Test7() {
     g_testOk = true;
-    std::printf("[7/9] real prologues: Run A probe hook targets (alloc + node pop)\n");
+    std::printf("[7/10] real prologues: Run A probe hook targets (alloc + node pop)\n");
     struct Pro {
         const char* label;
         uint8_t b[32];   // first bytes from work/acz_copy.exe.unpacked.exe, zero padded
@@ -761,63 +761,56 @@ bool Test7() {
 }
 
 // ---------------------------------------------------------------------------
-// 8. Real prologue of the plain-MSL guidance hook target (docs/MSL_PN.md)
+// 8. Real prologues of unified Euler PN targets (exe+0x13ECA0 & exe+0x90A60)
 // ---------------------------------------------------------------------------
-// FUN_14013ECA0 is the per-frame plain-MSL guidance/steering function found by the
-// Run B hardware watch.  Its entry prologue is
-//     48 8B C4        mov rax, rsp
-//     48 89 58 08     mov [rax+0x8], rbx
-//     48 89 70 18     mov [rax+0x18], rsi
-//     48 89 78 20     mov [rax+0x20], rdi
-// = 15 position-independent bytes ending exactly at the instruction boundary
-// 0x13ECAF (the following `push rbp` is NOT stolen).  If this ever stops decoding,
-// the plain-MSL PN hook must not be installed.
 bool Test8() {
     g_testOk = true;
-    std::printf("[8/9] real prologue: plain-MSL PN hook target (exe+0x13ECA0)\n");
-    uint8_t pro[32] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48,
-                       0x89, 0x70, 0x18, 0x48, 0x89, 0x78, 0x20};
-    size_t total = 0;
-    bool reloc = true;
-    int n = 0;
-    while (total < 14 && n < 8) {
-        const size_t len = acz::hook::InstructionLength(pro + total, 15 - total);
-        if (!len) {
-            reloc = false;
-            break;
+    std::printf("[8/10] real prologues: plain-MSL (0x13ECA0) + SPW (0x90A60)\n");
+    struct Item {
+        const char* name;
+        const uint8_t* bytes;
+        size_t len;
+    };
+    const Item items[2] = {
+        {"exe+0x13ECA0 plain-MSL guidance", acz::msl_pn::kMslPrologue,
+         sizeof(acz::msl_pn::kMslPrologue)},
+        {"exe+0x90A60 SPW Euler steer", acz::msl_pn::kSpwPrologue,
+         sizeof(acz::msl_pn::kSpwPrologue)},
+    };
+    for (const Item& it : items) {
+        uint8_t pro[32] = {};
+        std::memcpy(pro, it.bytes, it.len);
+        size_t total = 0;
+        bool reloc = true;
+        int n = 0;
+        while (total < 14 && n < 8) {
+            const size_t len = acz::hook::InstructionLength(pro + total, it.len - total);
+            if (!len) {
+                reloc = false;
+                break;
+            }
+            if (!acz::hook::InstructionRelocatable(pro + total, len)) reloc = false;
+            total += len;
+            ++n;
         }
-        if (!acz::hook::InstructionRelocatable(pro + total, len)) reloc = false;
-        total += len;
-        ++n;
-    }
-    std::printf("    %-30s instr=%d stolen=%zu relocatable=%s\n",
-                "exe+0x13ECA0 plain-MSL guidance", n, total, reloc ? "yes" : "no");
-    Check(total == 15, "decoder consumes 15 bytes (mov rax,rsp + three spill moves)");
-    Check(reloc, "every stolen instruction is relocatable (no RIP-relative operand)");
-    size_t probeStolen = 0;
-    std::string why;
-    const bool probed = acz::hook::Probe(pro, probeStolen, why);
-    Check(probed, "hook::Probe accepts the prologue");
-    if (probed) {
+        std::printf("    %-32s instr=%d stolen=%zu relocatable=%s\n", it.name, n, total,
+                    reloc ? "yes" : "no");
+        Check(total == 15, "decoder consumes 15 bytes (mov rax,rsp + three spill moves)");
+        Check(reloc, "every stolen instruction is relocatable (no RIP-relative operand)");
+        size_t probeStolen = 0;
+        std::string why;
+        const bool probed = acz::hook::Probe(pro, probeStolen, why);
+        Check(probed, "hook::Probe accepts the prologue");
         Check(probeStolen == 15, "hook::Probe reports 15 stolen bytes (14-byte abs jump + NOP)");
-    } else {
-        Check(false, "hook::Probe reports 15 stolen bytes (14-byte abs jump + NOP)");
-        std::printf("       refusal: %s\n", why.c_str());
+        if (!probed) std::printf("       refusal: %s\n", why.c_str());
     }
     return g_testOk;
 }
 
 // ---------------------------------------------------------------------------
-// 9. Step 1B Euler helper RVAs (verified against the unpacked reference image)
+// 9. Unified Euler PN RVAs, SPW call sites, and vtables (reference image check)
 // ---------------------------------------------------------------------------
-// The plain-MSL orientation takeover calls two pure-math game functions:
-//   FUN_140202FA0(out_mat16, euler4)   euler angles -> 4x4 matrix (sincos)
-//   FUN_1402036D0(out_euler4, in_euler4, rotvec3)   rotate Euler angles by rotvec
-// The DLL byte-checks their entries at runtime before calling them; this test
-// verifies the hard-coded expected bytes against work/acz_copy.exe.unpacked.exe so a
-// game update is caught offline (the file is the same reference used by the prologue
-// tests).  The functions themselves are never called here.
-struct HelperRva {
+struct RefItem {
     uint32_t rva;
     const uint8_t* bytes;
     size_t n;
@@ -826,19 +819,58 @@ struct HelperRva {
 
 bool Test9() {
     g_testOk = true;
-    std::printf("[9/9] Step 1B Euler helper entries (reference image byte check)%c", 10);
-    const HelperRva items[2] = {
-        {acz::msl_pn::kRvaEulerToMatrix, acz::msl_pn::kEulerToMatrixHead,
-         sizeof(acz::msl_pn::kEulerToMatrixHead), "FUN_140202FA0 (euler->matrix)"},
-        {acz::msl_pn::kRvaRotateEuler, acz::msl_pn::kRotateEulerHead,
-         sizeof(acz::msl_pn::kRotateEulerHead), "FUN_1402036D0 (rotate euler)"},
+    std::printf("[9/10] unified PN RVAs, 0x90A60 call sites & vtables (reference image)%c", 10);
+
+    static const uint8_t kCallQaam[5] = {0xE8, 0x93, 0x15, 0xFF, 0xFF};
+    static const uint8_t kCallSaam[5] = {0xE8, 0x24, 0x1D, 0xFF, 0xFF};
+    static const uint8_t kCallXmaaXlaa[5] = {0xE8, 0x84, 0x26, 0xFF, 0xFF};
+    static const uint8_t kCallXagm[5] = {0xE8, 0x51, 0xF4, 0xFF, 0xFF};
+    static const uint8_t kCallLasm[5] = {0xE8, 0x48, 0x39, 0xFF, 0xFF};
+    static const uint8_t kCallSod[5] = {0xE8, 0x49, 0x56, 0xFF, 0xFF};
+    // First vtable slot for both XMAA and XLAA points to exe+0xA3FC0 = 0x1400A3FC0.
+    static const uint8_t kVtSlot0[8] = {0xC0, 0x3F, 0x0A, 0x40, 0x01, 0x00, 0x00, 0x00};
+
+    // Always verify rel32 call math mathematically even without the image on disk.
+    struct CallSiteCheck {
+        uint32_t retRva;
+        const uint8_t* insn;
+        const char* label;
+    };
+    const CallSiteCheck callChecks[6] = {
+        {acz::msl_pn::kCallerQaam, kCallQaam, "QAAM retRva -> 0x90A60"},
+        {acz::msl_pn::kCallerSaam, kCallSaam, "SAAM retRva -> 0x90A60"},
+        {acz::msl_pn::kCallerXmaaXlaa, kCallXmaaXlaa, "XMAA/XLAA retRva -> 0x90A60"},
+        {acz::msl_pn::kCallerXagm, kCallXagm, "XAGM retRva -> 0x90A60"},
+        {acz::msl_pn::kCallerLasm, kCallLasm, "LASM retRva -> 0x90A60"},
+        {acz::msl_pn::kCallerSod, kCallSod, "SOD retRva -> 0x90A60"},
+    };
+    for (const CallSiteCheck& c : callChecks) {
+        int32_t rel = 0;
+        std::memcpy(&rel, c.insn + 1, 4);
+        const int64_t target = static_cast<int64_t>(c.retRva) + rel;
+        Check(c.insn[0] == 0xE8 && target == static_cast<int64_t>(acz::msl_pn::kRvaSpwSteer),
+              c.label);
+    }
+
+    const RefItem items[10] = {
+        {acz::msl_pn::kRvaMslGuidance, acz::msl_pn::kMslPrologue,
+         sizeof(acz::msl_pn::kMslPrologue), "FUN_14013ECA0 (plain MSL)"},
+        {acz::msl_pn::kRvaSpwSteer, acz::msl_pn::kSpwPrologue,
+         sizeof(acz::msl_pn::kSpwPrologue), "FUN_140090A60 (SPW steer)"},
+        {acz::msl_pn::kCallerQaam - 5, kCallQaam, 5, "QAAM call 0x90A60"},
+        {acz::msl_pn::kCallerSaam - 5, kCallSaam, 5, "SAAM call 0x90A60"},
+        {acz::msl_pn::kCallerXmaaXlaa - 5, kCallXmaaXlaa, 5, "XMAA/XLAA call 0x90A60"},
+        {acz::msl_pn::kCallerXagm - 5, kCallXagm, 5, "XAGM call 0x90A60"},
+        {acz::msl_pn::kCallerLasm - 5, kCallLasm, 5, "LASM call 0x90A60"},
+        {acz::msl_pn::kCallerSod - 5, kCallSod, 5, "SOD call 0x90A60"},
+        {acz::msl_pn::kVtableXmaa, kVtSlot0, 8, "WeaponExXmaaCtrl vtable[0]"},
+        {acz::msl_pn::kVtableXlaa, kVtSlot0, 8, "WeaponExXlaaCtrl vtable[0]"},
     };
 
-    // Parse the PE section table to map an RVA to a file offset.
     FILE* f = std::fopen("work/acz_copy.exe.unpacked.exe", "rb");
     if (f == nullptr) {
         std::printf("    (reference image work/acz_copy.exe.unpacked.exe not present - "
-                    "helper byte check skipped)%c", 10);
+                    "disk byte check skipped)%c", 10);
         return g_testOk;
     }
     uint8_t hdr[0x1000] = {};
@@ -861,7 +893,7 @@ bool Test9() {
     const size_t secTable = static_cast<size_t>(eLfanew) + 24 + optSize;
     Check(nsec >= 1 && secTable + static_cast<size_t>(nsec) * 40 <= got,
           "PE section table is inside the read window");
-    for (const HelperRva& it : items) {
+    for (const RefItem& it : items) {
         uint64_t fileOff = static_cast<uint64_t>(-1);
         for (uint16_t i = 0; i < nsec; ++i) {
             const uint8_t* sec = hdr + secTable + static_cast<size_t>(i) * 40;
@@ -884,11 +916,144 @@ bool Test9() {
                 match = std::memcmp(disk, it.bytes, it.n) == 0;
             }
         }
-        std::printf("    %-34s rva=0x%X first %zu bytes %s%c", it.name, it.rva, it.n,
-                    match ? "MATCH the reference image" : "DO NOT MATCH", 10);
+        std::printf("    %-34s rva=0x%X %zu bytes %s%c", it.name, it.rva, it.n,
+                    match ? "MATCH" : "MISMATCH", 10);
         Check(match, it.name);
     }
     std::fclose(f);
+    return g_testOk;
+}
+
+// ---------------------------------------------------------------------------
+// 10. Live 0x90A60-shaped 5-arg Win64 hook: caller return-address dispatch & arg5
+// ---------------------------------------------------------------------------
+using SpwTestFn = void (*)(float* slot, const float* aimPoint, float fps, float turnRate,
+                           float startAngDeg);
+void* volatile g_spwTestTramp = nullptr;
+volatile bool g_spwOverride = false;
+uintptr_t g_spwSeenCaller = 0;
+float g_spwSeenAim = 0.f;
+float g_spwSeenFps = 0.f;
+float g_spwSeenTurn = 0.f;
+float g_spwSeenStartAng = 0.f;
+int g_spwDetourHits = 0;
+
+__attribute__((noinline)) void SpwTestDetour(float* slot, const float* aimPoint, float fps,
+                                             float turnRate, float startAngDeg) {
+    g_spwSeenCaller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    g_spwSeenAim = (aimPoint != nullptr) ? *aimPoint : -1.f;
+    g_spwSeenFps = fps;
+    g_spwSeenTurn = turnRate;
+    g_spwSeenStartAng = startAngDeg;
+    ++g_spwDetourHits;
+    if (g_spwOverride) {
+        slot[0] = 111.f;
+        slot[1] = fps;
+        slot[2] = turnRate;
+        slot[3] = startAngDeg;
+        return;  // skip trampoline (override mode)
+    }
+    reinterpret_cast<SpwTestFn>(g_spwTestTramp)(slot, aimPoint, fps, turnRate, startAngDeg);
+}
+
+__attribute__((noinline)) void InvokeSpwSiteA(SpwTestFn fn, float* slot, const float* aim) {
+    asm volatile("" ::: "memory");
+    fn(slot, aim, 60.0f, 37.0f, 180.0f);
+    asm volatile("" ::: "memory");
+}
+
+__attribute__((noinline)) void InvokeSpwSiteB(SpwTestFn fn, float* slot, const float* aim) {
+    asm volatile("" ::: "memory");
+    fn(slot, aim, 120.0f, 150.0f, 90.0f);
+    asm volatile("" ::: "memory");
+}
+
+bool Test10() {
+    g_testOk = true;
+    std::printf("[10/10] live 0x90A60-shaped 5-arg Win64 hook (caller RIP + arg5)%c", 10);
+
+    auto* code = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, 0x100, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    Check(code != nullptr, "allocate executable stub page");
+    if (code == nullptr) return g_testOk;
+
+    // Identical 15-byte kSpwPrologue followed by Win64 body reading 5th stack arg.
+    static const uint8_t kTail[] = {
+        0x8B, 0x02,                    // mov eax, [rdx]
+        0x89, 0x01,                    // mov [rcx], eax
+        0xF3, 0x0F, 0x11, 0x51, 0x04,  // movss [rcx+4], xmm2
+        0xF3, 0x0F, 0x11, 0x59, 0x08,  // movss [rcx+8], xmm3
+        0xF3, 0x0F, 0x10, 0x44, 0x24, 0x28,  // movss xmm0, [rsp+0x28]
+        0xF3, 0x0F, 0x11, 0x41, 0x0C,  // movss [rcx+0x0C], xmm0
+        0xC3,                          // ret
+    };
+    std::memcpy(code, acz::msl_pn::kSpwPrologue, sizeof(acz::msl_pn::kSpwPrologue));
+    std::memcpy(code + sizeof(acz::msl_pn::kSpwPrologue), kTail, sizeof(kTail));
+    FlushInstructionCache(GetCurrentProcess(), code, 0x100);
+    DWORD oldProt = 0;
+    VirtualProtect(code, 0x100, PAGE_EXECUTE_READ, &oldProt);
+
+    volatile SpwTestFn fn = reinterpret_cast<SpwTestFn>(code);
+
+    acz::hook::InstallResult ir;
+    void* tramp = nullptr;
+    std::string why;
+    const bool installed = acz::hook::Install(code, AsVoid(&SpwTestDetour), &tramp, ir, &why);
+    Check(installed && ir.stolenBytes == 15, "install 15-byte hook on 0x90A60-shaped stub");
+    if (!installed) {
+        VirtualFree(code, 0, MEM_RELEASE);
+        return g_testOk;
+    }
+    g_spwTestTramp = tramp;
+
+    // 1. Passthrough mode across two distinct call sites with different arg5.
+    const float aimA = 42.5f;
+    const float aimB = 84.5f;
+    float slotA[4] = {};
+    float slotB[4] = {};
+    g_spwOverride = false;
+    g_spwDetourHits = 0;
+
+    InvokeSpwSiteA(fn, slotA, &aimA);
+    const uintptr_t callerA = g_spwSeenCaller;
+    Check(g_spwDetourHits == 1 && g_spwSeenAim == 42.5f && g_spwSeenFps == 60.f &&
+              g_spwSeenTurn == 37.f && g_spwSeenStartAng == 180.f,
+          "detour sees all 5 args accurately at call site A");
+    Check(slotA[0] == 42.5f && slotA[1] == 60.f && slotA[2] == 37.f && slotA[3] == 180.f,
+          "trampoline forwards 5th stack arg (180.0f) across relocated prologue (site A)");
+
+    InvokeSpwSiteB(fn, slotB, &aimB);
+    const uintptr_t callerB = g_spwSeenCaller;
+    Check(g_spwDetourHits == 2 && g_spwSeenAim == 84.5f && g_spwSeenFps == 120.f &&
+              g_spwSeenTurn == 150.f && g_spwSeenStartAng == 90.f,
+          "detour sees all 5 args accurately at call site B");
+    Check(slotB[0] == 84.5f && slotB[1] == 120.f && slotB[2] == 150.f && slotB[3] == 90.f,
+          "trampoline forwards 5th stack arg (90.0f) across relocated prologue (site B)");
+
+    const uintptr_t addrA = reinterpret_cast<uintptr_t>(&InvokeSpwSiteA);
+    const uintptr_t addrB = reinterpret_cast<uintptr_t>(&InvokeSpwSiteB);
+    Check(callerA != 0 && callerB != 0 && callerA != callerB &&
+              callerA > addrA && callerA < addrA + 256 &&
+              callerB > addrB && callerB < addrB + 256,
+          "__builtin_return_address(0) identifies distinct caller sites A and B");
+
+    // 2. Override mode (skip trampoline).
+    float slotOv[4] = {};
+    g_spwOverride = true;
+    InvokeSpwSiteA(fn, slotOv, &aimA);
+    Check(slotOv[0] == 111.f && slotOv[3] == 180.f,
+          "override path returns custom result cleanly without trampoline");
+
+    // 3. Remove hook and verify unhooked passthrough.
+    g_spwTestTramp = nullptr;
+    Check(acz::hook::Remove(code, ir), "Remove(stub) restores original prologue");
+    float slotPost[4] = {};
+    fn(slotPost, &aimA, 30.f, 99.f, 45.f);
+    Check(slotPost[0] == 42.5f && slotPost[1] == 30.f && slotPost[2] == 99.f &&
+              slotPost[3] == 45.f,
+          "unhooked direct call works cleanly with 5th stack arg");
+
+    VirtualFree(code, 0, MEM_RELEASE);
     return g_testOk;
 }
 
@@ -922,8 +1087,9 @@ int main() {
         {"proxy smoke test", &Test5},
         {"real MIS ring prologues", &Test6},
         {"real Run A probe prologues", &Test7},
-        {"real plain-MSL PN prologue", &Test8},
-        {"Euler helper entries (reference image)", &Test9},
+        {"real plain-MSL + SPW prologues", &Test8},
+        {"unified PN RVAs & call sites (reference image)", &Test9},
+        {"live 0x90A60-shaped 5-arg Win64 hook", &Test10},
     };
 
     for (const auto& t : tests) {

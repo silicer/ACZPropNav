@@ -15,10 +15,10 @@
 |---|---|
 | AC8 兼容的 INI（`[player]`/`[enemy]` + 五个参数 + 逐型号块） | ✅ 完成，`initest` 覆盖 |
 | 加载器 / 安装 / 卸载 / 日志 | ✅ 完成（安装=手工复制 DLL，见 §2） |
-| **特殊武器（QAAM/SAAM/XLAA/XMAA/XAGM）比例引导** | ✅ 真机验证（`exe+0x90510` 积分器钩子；QAAM 6 发全命中） |
-| **普通标准导弹（MSL）比例引导** | ✅ 真机验证（`FUN_14013ECA0` 后置钩子） |
-| 离线测试 | ✅ 全绿：`pnsim` 89 条断言（本机可跑）+ `initest`/`memtest`/`hooktest`/`hwwatchtest`/`smoke`（Windows PE） |
-| 朝向接管（让弹体模型跟着 PN 方向转） | ⚠️ 代码已基于 `fwd0` 重构标定，待下一次真机实测确认（§7） |
+| **特殊武器（QAAM/SAAM/XLAA/XMAA/XAGM/LASM）比例引导** | ⚠️ 已统一切换至 `exe+0x90A60` 闭式欧拉核心（静态/ABI 验证通过，待下次真机复验） |
+| **普通标准导弹（MSL）比例引导** | ⚠️ 已升级为 `FUN_14013ECA0` Option A 闭式欧拉前后置接管（待下次真机复验） |
+| 离线测试 | ✅ 全绿：`pnsim` 86 条断言（本机可跑）+ `initest`/`memtest`/`hooktest`（10 项含 `0x90A60` ABI 与实弹镜像校验）/`hwwatchtest`/`smoke`（Windows PE） |
+| 朝向接管与统一架构 | ✅ `FUN_140202FA0` 闭式逆已数学与静态反汇编完全确认，零标定直写 `slot+0x10`（§7） |
 
 历史上的"普通 MSL 未完成"早已解决；当年**如何**找到 `0x13ECA0` 的过程只留在
 git 历史里，结论在 §3 与 `docs/MSL_PN.md`。
@@ -86,11 +86,11 @@ ACZero\
 
 ### 3.1 两个钩子目标
 
-| | 普通 MSL | 特殊武器（QAAM/SAAM/…） |
+| | 普通 MSL（Option A） | 特殊武器（QAAM/SAAM/XMAA/XLAA/XAGM/LASM） |
 |---|---|---|
-| 钩子 | `FUN_14013ECA0` @ `RVA 0x13ECA0` | 共享转向积分器 @ `RVA 0x90510` |
-| 修改内容 | 导弹**位置**（后置）；姿态写入默认关闭（§7） | 导弹**速度矢量**（后置，保持速率大小） |
-| 入口字节 | 15 B `48 8B C4 \| 48 89 58 08 \| 48 89 70 18 \| 48 89 78 20`（边界 `0x13ECAF`） | 8 B `48 8B C4 C5 FA 11 58 20`；唯一化用 12 B 形式（后缀 `C5 FA 11 50`） |
+| 钩子 | `FUN_14013ECA0` @ `RVA 0x13ECA0`（前后置） | 共享欧拉制导 `FUN_140090A60` @ `RVA 0x90A60`（入口） |
+| 修改内容 | 预写欧拉角 `slot+0x10..0x18` 并临时替换 `slot+0x30` 影子记录（`startAng=0, lead=0`），原版函数完成后还原 `slot+0x30` 并置 `slot+0x47 \|= 1` + RWR | 按返回地址（及 `0x9E3DC` 处 vtable `0x2AF308`/`0x2AF560`）分武器写 `slot+0x10..0x18`，交回原调用方积分速度 |
+| 入口字节 | 15 B `48 8B C4 \| 48 89 58 08 \| 48 89 70 18 \| 48 89 78 20`（边界 `0x13ECAF`） | 15 B `48 8B C4 \| 48 89 58 08 \| 48 89 70 10 \| 48 89 78 18`（边界 `0x90A6F`） |
 | 权威文档 | `docs/MSL_PN.md` | `docs/MSL_PN.md` §10 + 本节 |
 
 ### 3.2 普通 MSL：`FUN_14013ECA0` 的调用约定
@@ -116,7 +116,7 @@ ACZero\
 目标位置解析：
 `objArray[tObj] -> +0x110`（部件数组，步长 `0x520`）`+ 0x520*tPart + 0x258`。
 `objArray` 优先取游戏自己的 ctrl 相对路径 `*(u64*)(*(u64*)(ctrl+0x08))`（读点 `0x13ED70`），
-回退 `*(u64*)(world+0x697B8)`；对象数 `world+0xA87E4`。
+回退 `*(u64*)(world+0x697B8)`；对象数 `*(u8*)(world+0x697EC)`。
 **目标速度不存在于任何结构里** —— 游戏自己也是逐帧差分。
 
 ### 3.3 武器参数记录 `P`（`.wpb`）
@@ -224,24 +224,17 @@ ACZero\
 
 ---
 
-## 7. 仍未接入 / 仍开放的（明确说清楚）
+## 7. 闭式欧拉统一架构说明与仍未接入项
 
-* **朝向接管（Step 1B）已定位并重构标定逻辑，待下一次真机实测确认。**
-  此前日志显示"命令转 `0.575°`，四个变体却转出 `9.9/11.0/9.9/11.0°`"（看似倍率错了 17–19 倍），
-  实则是 **基准比较对象错位**：`base` 与 `achieved` 用了速度方向 `vGameDir`（与矩阵轴 `fwd0`
-  存在 ~`10.45°` 固有夹角），所以 `(11.0 - 9.9)/2 = 0.55° ≈ 0.575°`，rotvec 幅值原本就近似 1:1 弧度！
-  重构后的 `CalibAttempt` + `EvaluateCalib` 改用 0.25 rad 合成扰动在草稿缓冲区测量相对 `fwd0` 的变化、
-  对行主序（`axis=3..5`）使用转置匹配的 `WorldToLocalForAxis`，并增加 zero-rotvec 零漂检查与倍率守卫；
-  如实机仍出现 `ok=0`，`MSLPN: STEP1B` 行新增的 `initOff` / `zeroDrift` 字段可直接判定根因。
-* **`slot+0x10` 到底是三段欧拉角还是四元数，历史文档互相矛盾。** 代码按**欧拉角**实现
-  且 `ok=0`，所以这条分歧目前**不影响**已验证可用的配置。判定方法同上：`ok=1` 说明欧拉角
-  理解正确；`ok=0` 就需要重新查。附带分歧：积分是 `+= speed*forward` 还是
-  `delta = -speed*axis`，标定用 `|dot|` 匹配把符号问题掩盖了。
-* `LifeTime` / `LockonRange` 在 PN 路径上**没有接线**：射程/寿命 kill 和 HUD 锁定圈仍由
-  原版负责（PN 只改位置与姿态，不改 `P` 记录）。特殊武器路径同理。
-* `MaxRotationAngle` 生效于两条 PN 路径的限速，但**没有真正写回 `P+0x2C`**；
-  若要"改数据就生效"，那是另一个方向（需在加载点重写 `P`）。
-* 特殊武器的 PN 仍然每帧受原版 `±1.42222 rad/s` 钳位影响（我们只改速度方向、不改幅值）。
+* **已确认并统一切换至 `FUN_140202FA0` 闭式逆（取代 Step 1B 运行时标定与 `0x90510` 覆盖）：**
+  对 `0x202FA0` 与 `0x2036D0` 的静态反汇编证明：`FUN_140202FA0` 构造行主序
+  `M = Rz(roll) * Rx(pitch) * Ry(yaw)`（行向量约定），导弹前进方向在普通 MSL 与特武中均为
+  `-Row2(M) = (-cos(p)*sin(y), sin(p), -cos(p)*cos(y))`（完全与 `roll` 无关）。
+  因此 `FwdToEuler` 可零标定、零游戏函数调用直接求逆（固定 `roll = 0`），两条路线共用同一份
+  `ComputePn` + 闭式欧拉内核，不再需要 `SlotCacheEntry::dir` 缓存、位置回滚或 `0x90510` 后置覆盖。
+* `LifeTime` / `LockonRange` 在实时 PN 路径上仍保持原版默认（若需修改射程/锁定圈可通过 `[vanilla]`
+  静态参数路径选配；其中普通 MSL Option A 影子记录从原 `.wpb` 拷贝 `range`）。
+* 特武侧的 `SOD`（`exe+0x9B417`）与 `LASM` ≥200 m 掠海巡航段保持原版飞行，不强行 PN 接管。
 
 ---
 
@@ -566,3 +559,13 @@ fi
 1. **高**：`mem.cpp::ForEachChunk` 漏传分块偏移 `off`（>256 KiB 扫描结果回绕到首块）；`msl_pn.cpp` `MaxHomingAngle = 360` 被拒且 `(180,360)` 余弦回绕；`log.cpp` 主日志按 `kMainCap` 自尾截断导致每行重写 500 KiB 死循环；`patcher.cpp` 积分器/环探测 thunk 先挂钩后写地址的 `call 0` 竞态及全局 trampoline 晚发布；`OnMissileSlotUpdated`（`0x90510`）热路径堆分配/写磁盘/`64` 槽写满停摆/`IsMissileSlot` 无重验重用风险；`mod.cpp` `AczAddonInit` 与 `ModThread` 对 `g_host.gameDir` 的数据竞争。
 2. **中**：`msl_pn.cpp` 对缓存朝向的 30° `vGameDir` 阈值截断 PN 提前量且导引头视场用了滞后 `vGameDir`（改用 `slot+0x38/+0x40/owner/pos` 检测行复用并用 `dir` 判 cone）；目标速度缓存同帧重复 EMA 与首帧 0 偏置；`ComputePn` 增加 `vc <= 0` 回退纯追踪保护并修正 `pnsim` `(k4)` 符号；`TerminalZone * 5.12f` 与详细日志单位修正；特武路径对齐 `180 °/s` 默认/`0` 纯追踪/`!hwWatch`/扩宽高速与长程阈值/看门狗重装清理；`config.cpp` 为 `[vanilla]` 单独放宽量程免被钳位到 `0..1`/`120`；`discovery.cpp` 支持负相对偏移并修复 `ValidateAgainstModel` 返回值。
 3. **低 + Step 1B**：Step 1B 标定改为基于 `fwd0` 与 `targetFwd` 并支持 `axis=3..5` 局部坐标变换；`hook.cpp` 补 `ImmZ(!rexW)`、`0F 38/3A` 长度校验、`0F` 保守白名单与 `ud0`/`ud1` 终结指令、`AllocNear(requireNear)`；代理 DLL 补冷路径懒解析 thunk；`build.sh`/`Makefile` 修复错误传递与缺失目标；文档同步至 **89** 条 `pnsim` 断言。
+
+---
+
+### §16.11 统一闭式欧拉比例引导重构（Option A 普通 MSL + `0x90A60` 特武）
+
+按用户要求把普通 MSL 与特殊武器两条路径统一到同一套闭式欧拉比例引导核心：
+
+1. **数学与反汇编确认**：`FUN_140202FA0` 为行主序 `M = Rz(roll)*Rx(pitch)*Ry(yaw)`，两套管线均以 `-Row2(M)` 推进位置/速度；新增 `EulerToFwd`、`FwdToEuler`、`EulerToMatrixRef`、`PredictMslNextSpeed`（`src/pn/msl_steer.h`），`pnsim` `(e1)–(e7)` 覆盖全象限闭环飞行与近极点俯仰稳定（总计 86 条断言）。
+2. **普通 MSL（`exe+0x13ECA0`，Option A）**：预勾直写 `slot+0x10` 并以每槽 `g_shadowP[i]` 影子记录临时屏蔽原版转向（`startAng=0, lead=0`），原版完成推进、烟迹和射程销毁后再还原 `slot+0x30` 并置 `slot+0x47 |= 1` 与 RWR 告警位；删除 Step 1B 标定、`SlotCacheEntry::dir` 与位置回滚。
+3. **特武（`exe+0x90A60`）**：取代原 `exe+0x90510` 积分器速度覆盖方案（从 `patcher.h`/`patcher.cpp` 移除 `InstallIntegratorHook`/`IsMissileSlot`/`OnMissileSlotUpdated`），按返回地址与 `XMAA`/`XLAA` vtable 区分武器并读目标原位与诱饵（`0x907E0`），同核心计算后直写 `slot+0x10`；`hooktest` Test8–Test10 实测验证 15B 序言、6 处调用点字节、vtable 与 5 参数堆栈第 5 参转发及 `__builtin_return_address(0)` 区分调用点。

@@ -161,22 +161,21 @@ LogLevel = 2        ; 2 = 详细：每 2 秒一行统计 + 每条修正明细
 
 ## 5. 制导钩子：已经预校准，只有游戏更新后才需要动
 
-**正常情况下这一节不用做任何事。** 两条钩子目标（普通 MSL 的 `exe+0x13ECA0`、
-特武的积分器 `exe+0x90510`）是**硬编码 RVA + 运行时逐字节校验**的：模组启动后
+**正常情况下这一节不用做任何事。** 两条统一欧拉制导钩子目标（普通 MSL 的 `exe+0x13ECA0`、
+特武共享制导 `exe+0x90A60`）是**硬编码 RVA + 运行时 15 字节逐字节校验**的：模组启动后
 校验目标函数的入口字节，对不上就**放弃安装、只写日志**，导弹保持原版行为，不会乱打补丁。
 机制、入口字节与槽布局见 [HANDOFF.md](HANDOFF.md) §3。
 
 一次 Steam 更新把 `.text` 挪走之后，你会看到：
 
 ```
-PN: 积分器字节校验失败 / integrator bytes mismatch ...           ← 特武路径
-MSLPN: hook not installed after 60 s (bytes never matched ...)   ← 普通 MSL 路径
+MSLPN: hook(s) not installed after 60 s (msl=0 spw=0)
 ```
 
 处置顺序：
 
 1. **先确认是不是只是没等到解密**：钩子是延迟安装的（每 200 ms 重试、最多 60 s），
-   游戏刚启动时的一次失败是正常的，日志里 `MSLPN: waiting for the SteamStub-decrypted .text` 就是这条。
+   游戏刚启动时前几次未命中是正常的，日志里 `MSLPN: waiting for the SteamStub-decrypted .text` 就是这条。
 2. 真的失配 ⇒ 用 `tools/re/xref.py` 在解包副本上重新定位那两个函数，更新
    `src/pn/msl_pn.h` / `src/core/patcher.cpp` 里的 RVA 与期望的入口字节。
    `hooktest` 里有离线断言钉死这些字节，改完跑一次就知道对不对。

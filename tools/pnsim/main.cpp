@@ -878,15 +878,18 @@ void TestMslSteer() {
     }
 }
 
-// (j) Step 1B orientation helpers: axis-angle from two unit vectors, matrix axis
-// identification (the runtime calibration uses exactly these), world->local, and a
-// quaternion-matrix reference for the rotation itself.
-void TestStep1B() {
-    using msl_steer::MatrixAxis;
-    using msl_steer::PickForwardAxis;
+// (j) Closed-form Euler <-> forward-vector math, speed prediction, Option A closed-loop PN,
+// and Rodrigues helpers used across the module.
+void TestEulerAndOptionA() {
+    using msl_steer::ComputePn;
+    using msl_steer::EulerToFwd;
+    using msl_steer::EulerToMatrixRef;
+    using msl_steer::FwdToEuler;
+    using msl_steer::PnInput;
+    using msl_steer::PnOutput;
+    using msl_steer::PredictMslNextSpeed;
     using msl_steer::RotateByRotVec;
     using msl_steer::RotVecFromTo;
-    using msl_steer::WorldToLocal;
 
     // rotvec from +z to +x is +y * pi/2 and rotating +z by it lands on +x.
     {
@@ -905,57 +908,10 @@ void TestStep1B() {
               "(j3) identical directions -> zero rotvec", "");
         Check(Length(RotVecFromTo(Vec3(0, 0, 1), Vec3(0, 0, -1), 3.14f)) < 1e-6f,
               "(j4) antiparallel directions -> zero rotvec (no unique axis)", "");
-        const Vec3 near(0.0f, std::sin(0.2f), std::cos(0.2f));  // 0.2 rad from +z
+        const Vec3 near(0.0f, std::sin(0.2f), std::cos(0.2f));
         const Vec3 rv = RotVecFromTo(Vec3(0, 0, 1), near, 0.05f);
         Check(std::fabs(Length(rv) - 0.05f) < 1e-5f,
               "(j5) rotvec magnitude is clamped to maxAngle", Fmt("|rv|=%.6f", Length(rv)));
-    }
-
-    // Matrix axis identification on a known y-rotation (row-major Ry(theta)):
-    // forward = column 2 = (sin, 0, cos).
-    const float th = 0.6f;
-    const float c = std::cos(th), sn = std::sin(th);
-    float m[16] = {c, 0.f, sn, 0.f, 0.f, 1.f, 0.f, 0.f, -sn, 0.f, c, 0.f, 0.f, 0.f, 0.f, 1.f};
-    {
-        const Vec3 heading(sn, 0.0f, c);
-        float score = 0.0f;
-        const int axis = PickForwardAxis(m, heading, &score);
-        Check(axis == 2 && std::fabs(score - 1.0f) < 1e-5f,
-              "(j6) PickForwardAxis finds column 2 of a y-rotation",
-              Fmt("axis=%d score=%.6f", axis, static_cast<double>(score)));
-        Check(MaxCompDiff(MatrixAxis(m, 2), heading) < 1e-6f,
-              "(j7) MatrixAxis(2) returns that column", "");
-        // REGRESSION: the row candidates used a stride of 3 instead of 4, so
-        // candidate 4 read (m[3],m[4],m[5]) and candidate 5 read (m[6],m[7],m[8]) -
-        // mixing in the w column and missing the real rows entirely. Nobody noticed
-        // because the calibration usually picks a column candidate; this pins both.
-        {
-            // A matrix built with a distinct value per element, so a wrong stride is
-            // guaranteed to change the result.
-            float mm[16];
-            for (int i = 0; i < 16; ++i) mm[i] = static_cast<float>(i + 1);
-            const Vec3 row0 = MatrixAxis(mm, 3);
-            const Vec3 row1 = MatrixAxis(mm, 4);
-            const Vec3 row2 = MatrixAxis(mm, 5);
-            Check(MaxCompDiff(row0, Vec3(1, 2, 3)) < 1e-6f &&
-                      MaxCompDiff(row1, Vec3(5, 6, 7)) < 1e-6f &&
-                      MaxCompDiff(row2, Vec3(9, 10, 11)) < 1e-6f,
-                  "(j7b) MatrixAxis rows use stride 4 (not 3)",
-                  Fmt("row1=(%g %g %g) row2=(%g %g %g)", static_cast<double>(row1.x),
-                      static_cast<double>(row1.y), static_cast<double>(row1.z),
-                      static_cast<double>(row2.x), static_cast<double>(row2.y),
-                      static_cast<double>(row2.z)));
-            // And the transpose relationship must hold for every axis candidate:
-            // matrix rows are identity-image under WorldToLocal only when consistent.
-            Check(MaxCompDiff(MatrixAxis(mm, 3), Vec3(mm[0], mm[1], mm[2])) < 1e-6f,
-                  "(j7c) MatrixAxis row0 == the first four floats' xyz", "");
-        }
-        Check(MaxCompDiff(WorldToLocal(m, heading), Vec3(0, 0, 1)) < 1e-5f,
-              "(j8) WorldToLocal maps the world heading back to +z", "");
-        Check(MaxCompDiff(WorldToLocal(m, MatrixAxis(m, 0)), Vec3(1, 0, 0)) < 1e-5f &&
-                  MaxCompDiff(WorldToLocal(m, MatrixAxis(m, 1)), Vec3(0, 1, 0)) < 1e-5f &&
-                  MaxCompDiff(WorldToLocal(m, MatrixAxis(m, 2)), Vec3(0, 0, 1)) < 1e-5f,
-              "(j9) WorldToLocal is the inverse of the row-major 3x3 part", "");
     }
 
     // Rotation vs an independent quaternion->matrix reference.
@@ -986,103 +942,225 @@ void TestStep1B() {
         }
     }
 
-    // (j12) REGRESSION: Step 1B calibration with an initial offset between vGameDir
-    // (`heading`) and MatrixAxis (`fwd0`), plus row-major vs column-major local axes.
+    // (e1) EulerToFwd vs -Row2(EulerToMatrixRef) grid test across pitch, yaw, and roll.
     {
-        using msl_steer::CalibEval;
-        using msl_steer::EvaluateCalib;
-        using msl_steer::WorldToLocalForAxis;
+        float maxFwdErr = 0.0f;
+        float maxOrthoErr = 0.0f;
+        for (int ip = -80; ip <= 80; ip += 16) {
+            const float p = DegToRad(static_cast<float>(ip));
+            for (int iy = -180; iy <= 180; iy += 30) {
+                const float y = DegToRad(static_cast<float>(iy));
+                const Vec3 fwd = EulerToFwd(p, y);
+                for (int ir = -180; ir <= 180; ir += 60) {
+                    const float r = DegToRad(static_cast<float>(ir));
+                    float m[16] = {};
+                    EulerToMatrixRef(p, y, r, m);
+                    const Vec3 negRow2(-m[8], -m[9], -m[10]);
+                    const float fe = MaxCompDiff(fwd, negRow2);
+                    if (fe > maxFwdErr) maxFwdErr = fe;
+                    for (int a = 0; a < 3; ++a) {
+                        for (int b = 0; b < 3; ++b) {
+                            const float dot =
+                                m[4 * a + 0] * m[4 * b + 0] +
+                                m[4 * a + 1] * m[4 * b + 1] +
+                                m[4 * a + 2] * m[4 * b + 2];
+                            const float oe = std::fabs(dot - ((a == b) ? 1.0f : 0.0f));
+                            if (oe > maxOrthoErr) maxOrthoErr = oe;
+                        }
+                    }
+                }
+            }
+        }
+        Check(maxFwdErr < 1e-6f && maxOrthoErr < 1e-5f,
+              "(e1) EulerToFwd == -Row2(FUN_140202FA0) independent of roll, and M is orthonormal",
+              Fmt("fwdErr=%.3g orthoErr=%.3g", static_cast<double>(maxFwdErr),
+                  static_cast<double>(maxOrthoErr)));
+    }
 
-        const Vec3 rInit(0.4f, 0.5f, 0.3f);
-        const Vec3 e0 = RotateByRotVec(Vec3(1, 0, 0), rInit);
-        const Vec3 e1 = RotateByRotVec(Vec3(0, 1, 0), rInit);
-        const Vec3 e2 = RotateByRotVec(Vec3(0, 0, 1), rInit);
-
-        // Column-major representation (basis vectors in columns -> axis=2, fwd0=e2).
-        const float mCol[16] = {
-            e0.x, e1.x, e2.x, 0.f,
-            e0.y, e1.y, e2.y, 0.f,
-            e0.z, e1.z, e2.z, 0.f,
-            0.f,  0.f,  0.f,  1.f,
+    // (e2) FwdToEuler -> EulerToFwd round-trip over 8 octants + cardinal axes.
+    {
+        const Vec3 dirs[] = {
+            Vec3(1, 0, 0),   Vec3(-1, 0, 0), Vec3(0, 0, 1),   Vec3(0, 0, -1),
+            Vec3(1, 1, 1),   Vec3(-1, 1, 1), Vec3(1, -1, 1),  Vec3(-1, -1, 1),
+            Vec3(1, 1, -1),  Vec3(-1, 1, -1), Vec3(1, -1, -1), Vec3(-1, -1, -1),
+            Vec3(0.3f, 0.9f, -0.2f), Vec3(-0.7f, -0.5f, 0.4f),
         };
-        // Row-major representation (basis vectors in rows -> axis=5, fwd0=e2).
-        const float mRow[16] = {
-            e0.x, e0.y, e0.z, 0.f,
-            e1.x, e1.y, e1.z, 0.f,
-            e2.x, e2.y, e2.z, 0.f,
-            0.f,  0.f,  0.f,  1.f,
+        float maxErr = 0.0f;
+        bool rollZero = true;
+        for (const Vec3& raw : dirs) {
+            Vec3 u;
+            Normalize(raw, u);
+            float p = 0.f, y = 0.f, r = 9.f;
+            if (!FwdToEuler(u, 0.42f, p, y, r)) {
+                maxErr = 999.f;
+                break;
+            }
+            if (r != 0.0f) rollZero = false;
+            const Vec3 rec = EulerToFwd(p, y);
+            const float err = MaxCompDiff(rec, u);
+            if (err > maxErr) maxErr = err;
+        }
+        Check(maxErr < 1e-5f && rollZero,
+              "(e2) FwdToEuler -> EulerToFwd round-trips all octants with roll == 0",
+              Fmt("maxErr=%.3g", static_cast<double>(maxErr)));
+    }
+
+    // (e3) Pole singularity (+Y and -Y) clamps pitch, preserves prevYaw, no NaN.
+    {
+        float pUp = 0.f, yUp = 0.f, rUp = 1.f;
+        const bool okUp = FwdToEuler(Vec3(0, 1, 0), -1.23f, pUp, yUp, rUp);
+        float pDn = 0.f, yDn = 0.f, rDn = 1.f;
+        const bool okDn = FwdToEuler(Vec3(0, -1, 0), 2.15f, pDn, yDn, rDn);
+        Check(okUp && okDn &&
+                  std::fabs(pUp - 1.5706963f) < 1e-5f && std::fabs(yUp - (-1.23f)) < 1e-6f &&
+                  rUp == 0.0f &&
+                  std::fabs(pDn - (-1.5706963f)) < 1e-5f && std::fabs(yDn - 2.15f) < 1e-6f &&
+                  rDn == 0.0f,
+              "(e3) pole vectors clamp pitch to +-(pi/2-1e-4) and preserve prevYaw", "");
+    }
+
+    // (e4) Degenerate inputs (zero, NaN, Inf) return false cleanly.
+    {
+        float p = 0.f, y = 0.f, r = 0.f;
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float inf = std::numeric_limits<float>::infinity();
+        Check(!FwdToEuler(Vec3(0, 0, 0), 0.f, p, y, r) &&
+                  !FwdToEuler(Vec3(qnan, 0, 0), 0.f, p, y, r) &&
+                  !FwdToEuler(Vec3(0, inf, 1), 0.f, p, y, r),
+              "(e4) degenerate inputs return false cleanly", "");
+    }
+
+    // (e5) PredictMslNextSpeed matches FUN_14013ECA0 constants and caps cleanly.
+    {
+        const float s0 = 10.0f;
+        const float s1 = PredictMslNextSpeed(s0, 60.0f);
+        const float expect1 = 10.0f + 7.1111107f / 60.0f;
+        const float cap60 = PredictMslNextSpeed(100.0f, 60.0f);
+        const float cap30 = PredictMslNextSpeed(200.0f, 30.0f);
+        const float negNan = PredictMslNextSpeed(std::numeric_limits<float>::quiet_NaN(), 60.0f);
+        Check(std::fabs(s1 - expect1) < 1e-6f &&
+                  std::fabs(cap60 - 4266.6665f / 60.0f) < 1e-5f &&
+                  std::fabs(cap30 - 4266.6665f / 30.0f) < 1e-5f &&
+                  std::fabs(negNan - 7.1111107f / 60.0f) < 1e-6f,
+              "(e5) PredictMslNextSpeed matches FUN_14013ECA0 acceleration, cap, and fps scale", "");
+    }
+
+    // (e6) Closed-loop Euler PN vs Pure Pursuit crossing engagement using exact
+    // EulerToFwd -> ComputePn -> FwdToEuler -> EulerToMatrixRef (-Row2) integration.
+    {
+        auto runEulerSim = [&](float amount, float& outMaxTurnDeg, bool& outFinite) {
+            constexpr float kFps = 60.0f;
+            constexpr float kMaxRot = 120.0f;  // 2.0 deg/frame
+            constexpr float kSpeed = 12.0f;    // m/frame (720 m/s)
+            Vec3 mPos(0.0f, 0.0f, 0.0f);
+            float ePitch = 0.0f, eYaw = -1.5707963f, eRoll = 0.0f;  // fwd = (+1, 0, 0)
+            Vec3 tPos(1800.0f, 150.0f, 900.0f);
+            const Vec3 tVel(0.0f, 0.0f, -4.5f);  // 270 m/s crossing target
+
+            float minMiss = Length(tPos - mPos);
+            outMaxTurnDeg = 0.0f;
+            outFinite = true;
+            for (int step = 0; step < 600; ++step) {
+                const Vec3 fwdPre = EulerToFwd(ePitch, eYaw);
+                PnInput in;
+                in.p = mPos;
+                in.v = fwdPre * kSpeed;
+                in.target = tPos;
+                in.targetVel = tVel;
+                in.gameFps = kFps;
+                in.amount = amount;
+                in.maxRotationDegPerSec = kMaxRot;
+                in.navConstant = 4.0f;
+                PnOutput out;
+                if (!ComputePn(in, out)) {
+                    outFinite = false;
+                    break;
+                }
+                const float td = RadToDeg(out.turnRad);
+                if (td > outMaxTurnDeg) outMaxTurnDeg = td;
+                Vec3 dirNew;
+                if (!Normalize(out.vNew, dirNew) ||
+                    !FwdToEuler(dirNew, eYaw, ePitch, eYaw, eRoll)) {
+                    outFinite = false;
+                    break;
+                }
+                // Integrate position with exact 0x202FA0 matrix -Row2 (same as game).
+                float m[16] = {};
+                EulerToMatrixRef(ePitch, eYaw, eRoll, m);
+                const Vec3 mVel(-m[8] * kSpeed, -m[9] * kSpeed, -m[10] * kSpeed);
+                const Vec3 relPos = tPos - mPos;
+                const Vec3 relVel = tVel - mVel;
+                const float vv = LengthSq(relVel);
+                const float tau = (vv > 1e-6f) ? Clampf(-Dot(relPos, relVel) / vv, 0.0f, 1.0f) : 0.0f;
+                const float miss = Length(relPos + relVel * tau);
+                if (miss < minMiss) minMiss = miss;
+                mPos += mVel;
+                tPos += tVel;
+                if (!std::isfinite(mPos.x) || !std::isfinite(mPos.y) || !std::isfinite(mPos.z)) {
+                    outFinite = false;
+                    break;
+                }
+                if (minMiss < 2.0f && step > 20) break;
+            }
+            return minMiss;
         };
 
-        const Vec3 fwd0 = MatrixAxis(mCol, 2);
-        // Simulate 10.45 deg static offset between velocity heading and matrix forward axis.
-        const Vec3 heading = RotateByRotVec(fwd0, e1 * DegToRad(10.45f));
-        const Vec3 d = NormalizedOr(RotateByRotVec(heading, e0 * 0.02f), fwd0);
-        Vec3 turnAxis;
-        Normalize(RotVecFromTo(heading, d, 1.57f), turnAxis);
-        const Vec3 probeWorld = turnAxis * 0.25f;
+        float maxTurnPn = 0.f, maxTurnPursuit = 0.f;
+        bool okPn = false, okPursuit = false;
+        const float missPn = runEulerSim(1.0f, maxTurnPn, okPn);
+        const float missPursuit = runEulerSim(0.0f, maxTurnPursuit, okPursuit);
+        Check(okPn && okPursuit && missPn < 5.0f && maxTurnPn <= (120.0f / 60.0f + 1e-3f) &&
+                  missPn < missPursuit,
+              "(e6) closed-loop Euler PN intercepts (<5 m), honors turn limit, and beats pursuit",
+              Fmt("missPn=%.2fm missPursuit=%.2fm maxTurn=%.3fdeg",
+                  static_cast<double>(missPn), static_cast<double>(missPursuit),
+                  static_cast<double>(maxTurnPn)));
+    }
 
-        // Case A: game expects +world rotvec on column-major matrix (variant 0).
-        {
-            const Vec3 probeLocal = WorldToLocalForAxis(mCol, 2, probeWorld);
-            Vec3 vFwd[4];
-            bool vOk[4] = {true, true, true, true};
-            vFwd[0] = RotateByRotVec(fwd0, probeWorld);
-            vFwd[1] = RotateByRotVec(fwd0, probeWorld * -1.f);
-            vFwd[2] = RotateByRotVec(fwd0, probeLocal);
-            vFwd[3] = RotateByRotVec(fwd0, probeLocal * -1.f);
-            const CalibEval ev = EvaluateCalib(fwd0, probeWorld, vFwd, vOk, fwd0, true);
-            Check(ev.ok && ev.best == 0 && std::fabs(ev.achieved[0] - ev.expectedMove) < 1e-4f,
-                  "(j12a) Step 1B calibration succeeds with 10.45 deg heading-vs-fwd0 offset (+world)",
-                  Fmt("ok=%d best=%d ach=%.4f exp=%.4f base=%.6f s0=%.6f", ev.ok ? 1 : 0, ev.best,
-                      static_cast<double>(ev.achieved[0]), static_cast<double>(ev.expectedMove),
-                      static_cast<double>(ev.base), static_cast<double>(ev.scores[0])));
-        }
-
-        // Case B: game expects +local rotvec on row-major matrix (axis=5, variant 2).
-        {
-            const Vec3 probeLocal = WorldToLocalForAxis(mRow, 5, probeWorld);
-            auto localToWorldRow = [&](const Vec3& rvLocal) {
-                return e0 * rvLocal.x + e1 * rvLocal.y + e2 * rvLocal.z;
-            };
-            Vec3 vFwd[4];
-            bool vOk[4] = {true, true, true, true};
-            vFwd[0] = RotateByRotVec(fwd0, localToWorldRow(probeWorld));
-            vFwd[1] = RotateByRotVec(fwd0, localToWorldRow(probeWorld * -1.f));
-            vFwd[2] = RotateByRotVec(fwd0, localToWorldRow(probeLocal));
-            vFwd[3] = RotateByRotVec(fwd0, localToWorldRow(probeLocal * -1.f));
-            const CalibEval ev = EvaluateCalib(fwd0, probeWorld, vFwd, vOk, fwd0, true);
-            Check(ev.ok && ev.best == 2 && std::fabs(ev.achieved[2] - ev.expectedMove) < 1e-4f,
-                  "(j12b) Step 1B calibration handles row-major WorldToLocalForAxis (axis=5, +local)",
-                  Fmt("ok=%d best=%d ach=%.4f exp=%.4f s2=%.6f", ev.ok ? 1 : 0, ev.best,
-                      static_cast<double>(ev.achieved[2]), static_cast<double>(ev.expectedMove),
-                      static_cast<double>(ev.scores[2])));
-        }
-
-        // Case C: wrong rotation magnitude scale (e.g. 8x scale, achieved >> expected) rejected.
-        {
-            const Vec3 probeLocal = WorldToLocalForAxis(mCol, 2, probeWorld);
-            Vec3 vFwd[4];
-            bool vOk[4] = {true, true, true, true};
-            vFwd[0] = RotateByRotVec(fwd0, probeWorld * 8.f);
-            vFwd[1] = RotateByRotVec(fwd0, probeWorld * -8.f);
-            vFwd[2] = RotateByRotVec(fwd0, probeLocal * 8.f);
-            vFwd[3] = RotateByRotVec(fwd0, probeLocal * -8.f);
-            const CalibEval ev = EvaluateCalib(fwd0, probeWorld, vFwd, vOk, fwd0, true);
-            Check(!ev.ok, "(j12c) wrong rotvec magnitude scale is rejected by EvaluateCalib", "");
-        }
-
-        // Case D: zero-rotvec non-identity drift rejected.
-        {
-            Vec3 vFwd[4];
-            bool vOk[4] = {true, true, true, true};
-            vFwd[0] = RotateByRotVec(fwd0, probeWorld);
-            vFwd[1] = RotateByRotVec(fwd0, probeWorld * -1.f);
-            vFwd[2] = RotateByRotVec(fwd0, WorldToLocalForAxis(mCol, 2, probeWorld));
-            vFwd[3] = RotateByRotVec(fwd0, WorldToLocalForAxis(mCol, 2, probeWorld) * -1.f);
-            const Vec3 badZero = RotateByRotVec(fwd0, e0 * 0.2f);
-            const CalibEval ev = EvaluateCalib(fwd0, probeWorld, vFwd, vOk, badZero, true);
-            Check(!ev.ok, "(j12d) non-identity zero-rotvec drift is rejected", "");
-        }
+    // (e7) Steep vertical climb (+Y pole) and vertical dive (-Y pole) stability.
+    {
+        auto runVertical = [&](float targetY) {
+            constexpr float kFps = 60.0f;
+            constexpr float kSpeed = 12.0f;
+            Vec3 mPos(0.0f, 0.0f, 0.0f);
+            float ePitch = 0.0f, eYaw = -1.5707963f, eRoll = 0.0f;
+            Vec3 tPos(200.0f, targetY, 0.0f);  // nearly straight up/down -> pushes pitch ~+-88 deg
+            float minMiss = Length(tPos - mPos);
+            float maxAbsPitchDeg = 0.0f;
+            for (int step = 0; step < 300; ++step) {
+                const Vec3 fwd = EulerToFwd(ePitch, eYaw);
+                PnInput in;
+                in.p = mPos;
+                in.v = fwd * kSpeed;
+                in.target = tPos;
+                in.targetVel = Vec3();
+                in.gameFps = kFps;
+                in.amount = 1.0f;
+                in.maxRotationDegPerSec = 180.0f;
+                PnOutput out;
+                if (!ComputePn(in, out)) return false;
+                Vec3 dirNew;
+                if (!Normalize(out.vNew, dirNew) ||
+                    !FwdToEuler(dirNew, eYaw, ePitch, eYaw, eRoll)) {
+                    return false;
+                }
+                const float ap = std::fabs(RadToDeg(ePitch));
+                if (ap > maxAbsPitchDeg) maxAbsPitchDeg = ap;
+                float m[16] = {};
+                EulerToMatrixRef(ePitch, eYaw, eRoll, m);
+                const Vec3 mVel(-m[8] * kSpeed, -m[9] * kSpeed, -m[10] * kSpeed);
+                const Vec3 relPos = tPos - mPos;
+                const float vv = LengthSq(mVel);
+                const float tau = (vv > 1e-6f) ? Clampf(Dot(relPos, mVel) / vv, 0.0f, 1.0f) : 0.0f;
+                const float miss = Length(relPos - mVel * tau);
+                if (miss < minMiss) minMiss = miss;
+                mPos += mVel;
+                if (minMiss < 2.0f) break;
+            }
+            return minMiss < 5.0f && maxAbsPitchDeg > 75.0f;
+        };
+        Check(runVertical(1800.0f) && runVertical(-1800.0f),
+              "(e7) steep vertical climb and dive (pitch > 75 deg) stay finite and intercept", "");
     }
 }
 
@@ -1646,7 +1724,7 @@ int main(int argc, char** argv) {
         TestLosAndRateLaw();
         TestDeterminism();
         TestMslSteer();
-        TestStep1B();
+        TestEulerAndOptionA();
         TestPn();
         std::printf("--- %d checks, %d failure(s) ---\n\n", g_checks, g_failures);
         selftestCode = g_failures == 0 ? 0 : 1;

@@ -8,19 +8,19 @@ This document covers the guidance law in `src/pn/pn.cpp`:
 * how the blend maps onto the AC8-compatible `HomingForesightAmount` knob,
 * the offline engagement simulator `tools/pnsim` and the numbers it measures.
 
-> **Which of these runs in the game.** Two paths, two formulations, same law:
+> **Which of these runs in the game.** Both live paths now share one unified closed-form
+> Euler PN core (`src/pn/msl_steer.h::ComputePn` (`ω = N·λ̇`) + closed-form inverse of
+> `FUN_140202FA0` in `src/pn/msl_pn.cpp`):
 >
-> * the **special-weapon** hook (`exe+0x90510`) runs exactly what this page describes —
->   `src/pn/pn.cpp::ComputeGuidance`, a lead-point PN
->   (`target + targetVel·tGo·amount`) blended angularly against pure pursuit;
-> * the **plain-MSL** hook (`exe+0x13ECA0`) runs the rate form in
->   `src/pn/msl_steer.h::ComputePn` (`ω = N·λ̇`), because it writes a *position* and can
->   therefore command a turn rate directly instead of expressing it as an aim point.
+> * the **plain-MSL** hook (`exe+0x13ECA0`, Option A) writes `slot+0x10` pre-update and swaps
+>   a temporary shadow record (`startAng=0, lead=0`) before calling vanilla integration;
+> * the **special-weapon** hook (`exe+0x90A60`) intercepts shared SPW Euler steering and writes
+>   `slot+0x10` directly before returning to the caller's velocity integrator.
 >
 > Both drive `λ̇ → 0`, both blend against pure pursuit by `HomingForesightAmount`, and
-> both are rate-limited by `MaxRotationAngle`. The *numbers* on this page come from the
-> `pn.cpp` formulation, which is the one the simulator measures. For the installed
-> behaviour of each path see `docs/MSL_PN.md`.
+> both are rate-limited by `MaxRotationAngle` per-weapon and per-side (`[player]`/`[enemy]`).
+> `src/pn/pn.cpp::ComputeGuidance` remains the lead-point reference model measured by the
+> `tools/pnsim` 198-scenario engagement sweep on this page and used by legacy `[runtime] EntityOverride`.
 
 Everything below is reproducible offline: `./build.sh` builds `build/pnsim.exe`, then
 `./build/pnsim.exe --selftest` and `./build/pnsim.exe --report` (on a non-Windows host
@@ -272,10 +272,11 @@ does internally — that came from the in-game runs.
 
 ## 5. Production pipeline (pseudocode)
 
-`GuidanceResult ComputeGuidance(in, params)` — the `pn.cpp` pipeline, used by
-the offline simulator and the special-weapon `0x90510` integrator hook. The
-plain-MSL `0x13ECA0` hook runs `msl_steer.h::ComputePn` (`docs/MSL_PN.md` "STEP 2"),
-which is the λ̇ rate form of the same law. One call per missile per frame:
+`GuidanceResult ComputeGuidance(in, params)` — the `pn.cpp` reference pipeline measured by
+the offline simulator sweep (and legacy `EntityOverride`). Both live missile hooks
+(`exe+0x13ECA0` Option A for plain MSL and `exe+0x90A60` for special weapons) run
+`msl_steer.h::ComputePn`, the λ̇ rate form of the same law coupled with closed-form Euler
+attitude conversion. One call per missile per frame:
 
 ```
 if (!allFinite(in) || dt < 0 || !allFinite(params))        -> valid=false, dir=0

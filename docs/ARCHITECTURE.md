@@ -127,37 +127,16 @@ records again the mod can find them by value instead of by hard-coded offsets:
 
 ## Guidance override
 
-What ships are **two post-update hooks** that run the PN math on the game's own state,
-each independent of the value-correlation path above (so they work even when nothing was
-ever "discovered"):
+What ships is a **unified closed-form Euler PN** core (`src/pn/msl_steer.h` + `src/pn/msl_pn.{h,cpp}`) attached at two validated game functions, independent of the value-correlation path above (so it works even when nothing was ever "discovered"):
 
 | path | hook | written | math | authority |
 | --- | --- | --- | --- | --- |
-| plain MSL | `FUN_14013ECA0` @ `RVA 0x13ECA0`, after the vanilla body | missile **position** (`slot+0x00..0x08`), and optionally the slot's attitude | `src/pn/msl_steer.h::ComputePn` — true `ω = N·λ̇` rate law | `docs/MSL_PN.md` |
-| special weapons | steering integrator @ `RVA 0x90510`, after the vanilla body | missile **velocity** (`slot+0x20..0x2C`), same speed magnitude | `src/pn/pn.cpp::ComputeGuidance` — lead-point PN blended with pursuit | `docs/MSL_PN.md`, `docs/PN.md` |
+| plain MSL | `FUN_14013ECA0` @ `RVA 0x13ECA0` (Option A pre/post) | Euler attitude (`slot+0x10..0x18`), temporary shadow `slot+0x30` (`startAng=0, lead=0`) restored post-call + RWR/warning flags | `src/pn/msl_steer.h::ComputePn` — true `ω = N·λ̇` rate law via closed-form `EulerToFwd`/`FwdToEuler` | `docs/MSL_PN.md` |
+| special weapons | `FUN_140090A60` @ `RVA 0x90A60` (shared SPW Euler guidance) | Euler attitude (`slot+0x10..0x18`), then returns to caller's velocity integrator (`0x90510` / `0x90FF0` / `0x9D260`) | same `ComputePn` + closed-form `EulerToFwd`/`FwdToEuler` (raw target pos + decoy resolution) | `docs/MSL_PN.md` |
 
-Both take `HomingForesightAmount` as the pursuit↔PN blend, rate-limit the commanded turn by
-`MaxRotationAngle · (1/gameFps)` and gate on the seeker cone; they differ only in how the PN
-demand is expressed (a rate, vs. an aim point) and therefore in which write they can make.
-Neither hook logs or allocates: they publish into fixed arrays that `Tick()` drains on the
-worker thread. Addresses, entry bytes and the full slot/field maps are in
-`docs/HANDOFF.md` §3.
+Both paths share the same closed-form inverse of `FUN_140202FA0`, use `HomingForesightAmount` as the pursuit↔PN blend, rate-limit turn by `MaxRotationAngle / fps`, gate on `MaxHomingAngle`, and honor `[player]`/`[enemy]` per weapon (`msl`, `qaam`, `saam`, `xlaa`/`laam`, `xmaa`/`4aam`/`6aam`/`2aam`, `xagm`, `lasm`, while leaving `sod` and LASM >200 m sea-skimming cruise vanilla). Neither hook logs or allocates: both publish into fixed arrays drained by `Tick()` on the worker thread. Addresses, entry bytes and the full slot/field maps are in `docs/HANDOFF.md` §3.
 
-One consequence worth knowing: the engine does not tell the mod which weapon a
-special-weapon slot belongs to, so that whole path is driven by the **`[player] msl`**
-entry of the INI (all homing special weapons share it). The plain-MSL path *does* separate
-`[player]` from `[enemy]` per slot.
-
-Optional static adapter (**ParamPatch**, no hooks, opt-in via the INI's `[vanilla]`
-section): writes the four static properties (`MaxRotationAngle`, `MaxHomingAngle`,
-`LifeTime`, `LockonRange`) into the verified parameter rows. Safe and read-back verified —
-but see the warning under "Discovery order": on the shipping build the records are
-re-serialised, so this path does not find them and is off by default.
-
-The older "AimPoint / lead point" description — steer toward
-`targetPos + targetVel·tGo·lead`, `tGo = range/closingSpeed` — is what the special-weapon
-path still does (`pn.cpp::ProportionalNavigationDirection`), and it is what `pnsim`'s
-engagement sweeps in `docs/PN.md` measure. The plain-MSL path moved to the λ̇ rate form in
+`src/pn/pn.cpp::ComputeGuidance` remains only for `tools/pnsim` engagement sweeps (`docs/PN.md`) and legacy `[runtime] EntityOverride`.
 `msl_steer.h` because writing a *position* lets it command the turn rate directly instead
 of expressing it as an aim point.
 

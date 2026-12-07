@@ -150,57 +150,68 @@ inline Vec3 RotVecFromTo(const Vec3& from, const Vec3& to, float maxAngleRad) {
     return axis * angle;
 }
 
-// Direction candidate of a 4x4 float matrix: 0..2 = columns of the row-major
-// interpretation (m[c], m[4+c], m[8+c]), 3..5 = its rows.  The calibration picks
-// whichever candidate matches the missile heading; this covers both storage orders.
-inline Vec3 MatrixAxis(const float m[16], int candidate) {
-    if (candidate < 0 || candidate > 5) return Vec3();
-    // Row-major 4x4: the stride between consecutive elements of a row/column is 4,
-    // never 3. Using 3 for the row candidates read (m[3],m[4],m[5]) / (m[6],m[7],m[8]),
-    // which mixes in the w column and misses the real second row entirely.
-    if (candidate < 3) return Vec3(m[candidate], m[4 + candidate], m[8 + candidate]);
-    const int r = candidate - 3;
-    return Vec3(m[4 * r], m[4 * r + 1], m[4 * r + 2]);
+// Closed-form Euler <-> forward unit vector matching FUN_140202FA0:
+//   FUN_140202FA0 builds row-major M = Rz(roll) * Rx(pitch) * Ry(yaw) (row-vector
+//   convention v_world = v_local * M), and both plain MSL (0x13ECA0) and SPW (0x90510)
+//   advance position along `-Row2(M)`.
+//   Row2(M) = (cos(pitch)*sin(yaw), -sin(pitch), cos(pitch)*cos(yaw)), independent
+//   of roll.
+inline Vec3 EulerToFwd(float pitch, float yaw) {
+    const float cp = std::cos(pitch);
+    return Vec3(-cp * std::sin(yaw), std::sin(pitch), -cp * std::cos(yaw));
 }
 
-// Best forward-axis candidate for a heading (unit-vector dot product).  Returns the
-// candidate index (0..5) or -1; `outScore` receives the best dot product.
-inline int PickForwardAxis(const float m[16], const Vec3& heading, float* outScore) {
-    if (outScore != nullptr) *outScore = -2.f;
-    Vec3 h;
-    if (!Normalize(heading, h)) return -1;
-    int best = -1;
-    float bestS = -2.f;
-    for (int c = 0; c < 6; ++c) {
-        Vec3 u;
-        if (!Normalize(MatrixAxis(m, c), u)) continue;
-        const float sc = Dot(u, h);
-        if (sc > bestS) {
-            bestS = sc;
-            best = c;
-        }
-    }
-    if (outScore != nullptr) *outScore = bestS;
-    return best;
+// Exact inverse of EulerToFwd with roll = 0 and pole clamp at +/- (pi/2 - 1e-4).
+inline bool FwdToEuler(const Vec3& dir, float prevYaw, float& outPitch, float& outYaw,
+                       float& outRoll) {
+    Vec3 u;
+    if (!Normalize(dir, u)) return false;
+    constexpr float kMaxPitch = 1.5706963f;  // pi/2 - 1e-4f
+    const float y = Clampf(u.y, -1.0f, 1.0f);
+    outPitch = Clampf(std::asin(y), -kMaxPitch, kMaxPitch);
+    const float horizSq = u.x * u.x + u.z * u.z;
+    outYaw = (horizSq > 1e-10f) ? std::atan2(-u.x, -u.z)
+                                : (std::isfinite(prevYaw) ? prevYaw : 0.0f);
+    outRoll = 0.0f;
+    return std::isfinite(outPitch) && std::isfinite(outYaw);
 }
 
-// World -> local: transpose of the 3x3 part (column-basis / row-major matrices where
-// candidate axes 0..2 are columns). Used directly by WorldToLocalForAxis(axis < 3)
-// and unit-tested by pnsim (j8)-(j9).
-inline Vec3 WorldToLocal(const float m[16], const Vec3& v) {
-    return Vec3(m[0] * v.x + m[4] * v.y + m[8] * v.z,
-                m[1] * v.x + m[5] * v.y + m[9] * v.z,
-                m[2] * v.x + m[6] * v.y + m[10] * v.z);
+// Exact row-major 4x4 replica of FUN_140202FA0 (Rz(roll) * Rx(pitch) * Ry(yaw))
+// for offline verification in pnsim.
+inline void EulerToMatrixRef(float pitch, float yaw, float roll, float m[16]) {
+    const float cp = std::cos(pitch), sp = std::sin(pitch);
+    const float cy = std::cos(yaw), sy = std::sin(yaw);
+    const float cr = std::cos(roll), sr = std::sin(roll);
+    m[0] = cr * cy + sr * sp * sy;
+    m[1] = sr * cp;
+    m[2] = -cr * sy + sr * sp * cy;
+    m[3] = 0.0f;
+
+    m[4] = -sr * cy + cr * sp * sy;
+    m[5] = cr * cp;
+    m[6] = sr * sy + cr * sp * cy;
+    m[7] = 0.0f;
+
+    m[8] = cp * sy;
+    m[9] = -sp;
+    m[10] = cp * cy;
+    m[11] = 0.0f;
+
+    m[12] = 0.0f;
+    m[13] = 0.0f;
+    m[14] = 0.0f;
+    m[15] = 1.0f;
 }
 
-// World -> local aware of whether MatrixAxis selected columns (0..2) or rows (3..5).
-inline Vec3 WorldToLocalForAxis(const float m[16], int axis, const Vec3& v) {
-    if (axis >= 3 && axis <= 5) {
-        return Vec3(m[0] * v.x + m[1] * v.y + m[2] * v.z,
-                    m[4] * v.x + m[5] * v.y + m[6] * v.z,
-                    m[8] * v.x + m[9] * v.y + m[10] * v.z);
-    }
-    return WorldToLocal(m, v);
+// Plain-MSL per-frame speed prediction matching FUN_14013ECA0 (0x13F1A5..0x13F1EA):
+// adds 7.1111107 / fps per frame up to 4266.6665 / fps.
+inline float PredictMslNextSpeed(float curSpeed, float fps) {
+    const float f = (std::isfinite(fps) && fps >= 1.0f && fps <= 1000.0f) ? fps : 60.0f;
+    const float accel = 7.1111107f / f;
+    const float maxSpd = 4266.6665f / f;
+    const float s = (std::isfinite(curSpeed) && curSpeed >= 0.0f) ? curSpeed : 0.0f;
+    const float next = s + accel;
+    return (next > maxSpd) ? maxSpd : next;
 }
 
 // Rodrigues rotation of v by a rotation vector (axis * angle).  Reference
@@ -212,56 +223,6 @@ inline Vec3 RotateByRotVec(const Vec3& v, const Vec3& rotvec) {
     if (!Normalize(rotvec, axis)) return v;
     const float c = std::cos(ang), sn = std::sin(ang);
     return v * c + Cross(axis, v) * sn + axis * (Dot(axis, v) * (1.f - c));
-}
-
-// Pure evaluation of Step 1B calibration against the pre-rotation matrix axis `fwd0`
-// rather than `vGameDir`, eliminating any static offset between `fwd0` and `vGameDir`.
-struct CalibEval {
-    float base = -2.f;
-    float expectedMove = 0.f;
-    float scores[4] = {-2.f, -2.f, -2.f, -2.f};
-    float achieved[4] = {0.f, 0.f, 0.f, 0.f};
-    float zeroDrift = 0.f;
-    int best = -1;
-    bool ok = false;
-};
-
-inline CalibEval EvaluateCalib(const Vec3& fwd0, const Vec3& probeWorld,
-                               const Vec3 variantFwd[4], const bool variantOk[4],
-                               const Vec3& zeroFwd, bool hasZeroFwd) {
-    CalibEval out;
-    Vec3 f0;
-    if (!Normalize(fwd0, f0)) return out;
-    const Vec3 targetFwd = RotateByRotVec(f0, probeWorld);
-    out.expectedMove = AngleBetween(f0, targetFwd);
-    out.base = Dot(f0, targetFwd);
-    out.zeroDrift = hasZeroFwd ? AngleBetween(f0, zeroFwd) : 0.f;
-
-    float bestScore = -2.f;
-    float secondScore = -2.f;
-    for (int v = 0; v < 4; ++v) {
-        if (!variantOk[v]) continue;
-        Vec3 fv;
-        if (!Normalize(variantFwd[v], fv)) continue;
-        out.scores[v] = Dot(fv, targetFwd);
-        out.achieved[v] = AngleBetween(f0, fv);
-        if (out.scores[v] > bestScore) {
-            secondScore = bestScore;
-            bestScore = out.scores[v];
-            out.best = v;
-        } else if (out.scores[v] > secondScore) {
-            secondScore = out.scores[v];
-        }
-    }
-
-    if (out.best < 0) return out;
-    const float ach = out.achieved[out.best];
-    out.ok = (out.expectedMove > 0.01f) &&
-             (!hasZeroFwd || out.zeroDrift < 0.01f) &&
-             (out.scores[out.best] > out.base + 0.001f) &&
-             (ach >= out.expectedMove * 0.5f && ach <= out.expectedMove * 1.8f) &&
-             ((out.scores[out.best] - secondScore) >= 0.0005f);
-    return out;
 }
 
 // Resolve effective seeker cone half-angle in degrees.

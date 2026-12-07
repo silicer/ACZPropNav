@@ -15,7 +15,7 @@ was still load-bearing was carried over (see "What was removed", below).
 |---|------|--------------|
 | 1 | [`../README.md`](../README.md) | What the mod does, how to install it, how to configure it. That is all a player needs. |
 | 2 | [`HANDOFF.md`](HANDOFF.md) | The maintainer page: status, what ships, the INI contract, the verified RVAs/slot layout, the environment traps, and **the routes already proven dead**. Bilingual (Chinese first). |
-| 3 | [`MSL_PN.md`](MSL_PN.md) | The technical core: the two hooks (`exe+0x13ECA0` for plain MSL, `exe+0x90510` for special weapons), the slot layout, the PN math, the INI mapping, the log fields, and how to verify a fix in one in-game run. |
+| 3 | [`MSL_PN.md`](MSL_PN.md) | The technical core: the unified closed-form Euler PN hooks (`exe+0x13ECA0` Option A for plain MSL, `exe+0x90A60` for special weapons), the slot layout, the PN math, the INI mapping, the log fields, and how to verify a fix in one in-game run. |
 
 Then, by task:
 

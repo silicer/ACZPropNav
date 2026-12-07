@@ -63,13 +63,7 @@ public:
     // Called from the calibrated guidance detour (see patcher.cpp).
     void OnGuidanceHookHit(uintptr_t self);
 
-    // Called from the PN integrator hook. `slot` is the engine object passed in
-    // rdx; `caller` is the return address inside the game (which call site reached
-    // the integrator). docs/ARCHITECTURE.md/§10.
-    void OnMissileSlotUpdated(uintptr_t slot, uintptr_t caller);
-
 private:
-    bool InstallIntegratorHook(bool quiet = false);
     void RunDiscovery(bool force = false);
     // Exact-record scan: the shipping missile records are loaded verbatim from
     // data/mis/mpl/*.wpb, so we can find them by their byte pattern and patch
@@ -238,112 +232,6 @@ private:
     volatile long ringSrcCount_ = 0;
     volatile long long ringPushCount_ = 0;
     double lastRingSummary_ = 0.0;
-    // --- proportional-navigation integrator hook (docs/ARCHITECTURE.md) ---
-    void* pnThunk_ = nullptr;   // RWX stub: call trampoline, then our handler
-    bool pnHooked_ = false;
-    // Our DLL is loaded while acz.exe's imports are being resolved, i.e. BEFORE the
-    // SteamStub stub decrypts .text. The hook therefore has to wait for the real
-    // bytes to appear; Tick() retries every 200 ms until they do.
-    bool pendingHook_ = false;
-    double lastHookTry_ = 0.0;
-    int hookTries_ = 0;
-    // Is `slot` really a missile slot inside a weapon-controller array? The shared
-    // integrator is also reached for non-missile objects, and writing those corrupts
-    // the game (observed as wrong HUD numbers), so every slot must pass this test.
-    bool IsMissileSlot(uintptr_t slot, char* className = nullptr, size_t classNameCap = 0);
-
-    struct SlotHistory {
-        uintptr_t slot = 0;
-        Vec3 aim;             // target position seen last frame
-        Vec3 tgtVel;          // target velocity (smoothed)
-        Vec3 prevDir;         // last commanded or flown unit direction
-        float age = 0.f;      // slot+0x54: engine-maintained age in seconds (= frame clock)
-        float dtLast = 1.f / 60.f;  // frame period measured from `age`
-        uint32_t lastUse = 0;
-        uint8_t tgtObj = 0xFF;
-        uint8_t tgtPart = 0xFF;
-        bool velSmoothValid = false;
-        bool prevDirValid = false;
-        bool valid = false;
-    };
-    static constexpr int kSlotHistoryCap = 64;
-    SlotHistory slotHistory_[kSlotHistoryCap];  // fixed-size LRU, keyed by MissileSlot address
-    uint32_t historyClock_ = 0;
-
-    struct SlotClassEntry {
-        uintptr_t slot = 0;
-        uintptr_t ctrl = 0;
-        uintptr_t vtable = 0;
-        int slotIdx = -1;
-        uint32_t lastUse = 0;
-        uint32_t negUntil = 0;
-        bool isMissile = false;
-        bool valid = false;
-    };
-    static constexpr int kSlotClassCacheCap = 512;
-    SlotClassEntry slotClassCache_[kSlotClassCacheCap];
-    uint32_t classCacheClock_ = 0;
-
-    struct CallerInfo {
-        volatile long long caller = 0;   // 0 = free slot
-        volatile long long count = 0;
-        volatile long long firstSlot = 0;
-        long dumpBits[28] = {};
-        volatile long dumpOkMask = 0;
-        volatile long ready = 0;         // 0=empty, 2=writing, 1=ready
-        volatile long logged = 0;
-    };
-    static constexpr int kCallerSlots = 64;
-    CallerInfo callersSeen_[kCallerSlots];
-    volatile long callerCount_ = 0;
-
-    struct PnLogDetail {
-        volatile long ready = 0;  // 0=free, 2=writing, 1=ready
-        long long frameNum = 0;
-        long dryRun = 0;
-        long rangeBits = 0;
-        long losDegBits = 0;
-        long turnDegBits = 0;
-        long speedMsBits = 0;
-        long tGoBits = 0;
-    };
-    static constexpr int kPnDetailSlots = 16;
-    PnLogDetail pnDetails_[kPnDetailSlots];
-
-    struct PnEvent {
-        volatile long ready = 0;  // 0=free, 2=writing, 1=ready
-        long kind = 0;            // 1=missileSlot, 2=nonMissile, 3=badGeom
-        long long a = 0;
-        long long b = 0;
-        long f0 = 0;
-        long f1 = 0;
-        long f2 = 0;
-        char text[96] = {};
-    };
-    static constexpr int kPnEventSlots = 16;
-    PnEvent pnEvents_[kPnEventSlots];
-
-    void PublishPnEvent(long kind, long long a, long long b, float f0, float f1, float f2,
-                        const char* text);
-    void DrainPnLogs(double now);
-
-    volatile long long pnFrames_ = 0;
-    volatile long pnSlotsSeen_ = 0;
-    volatile long pnLaunches_ = 0;   // slot age reset / first sighting = a new missile
-    volatile long pnNonMissile_ = 0; // integrator calls on non-missiles
-    volatile long pnBadGeometry_ = 0;// skipped: tGo saturated
-    volatile long long pnIntegratorCalls_ = 0;  // every entry into the hook
-    volatile long long pnApplied_ = 0;
-    volatile long long pnSkipped_ = 0;
-    volatile long pnLastRangeBits_ = 0;
-    volatile long pnLastSpeedBits_ = 0;
-    volatile long pnLastDtBits_ = 0;
-    long long lastReportedPnFrames_ = -1;
-    double lastPnSummary_ = 0.0;
-    double lastHookCheck_ = 0.0;                             // watchdog timer
-    double lastHeartbeat_ = 0.0;                             // stats heartbeat timer
-    double lastHookAnomaly_ = 0.0;                           // throttle for odd byte reads
-    int hookReinstalls_ = 0;                                 // watchdog reinstall attempts
 
     double startStamp_ = 0.0;
     double lastDiscovery_ = 0.0;

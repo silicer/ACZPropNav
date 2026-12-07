@@ -181,9 +181,29 @@ inline float BitsToFloat(long bits) {
 // float dt in xmm1. HookArgCount=1 means "this only".
 typedef void (*GuidanceFn)(void* self, float dt);
 void* volatile g_trampoline = nullptr;
-void* volatile g_pnTrampoline = nullptr;  // trampoline of the PN integrator hook
 
 int g_hookArgCount = 2;
+
+bool ReadRttiClassName(uintptr_t obj, char* out, size_t cap) {
+    if (out != nullptr && cap > 0) out[0] = '\0';
+    if (obj < 0x10000 || out == nullptr || cap == 0) return false;
+    mem::ModuleInfo mi;
+    if (!mem::MainModule(mi)) return false;
+    uintptr_t vt = 0;
+    if (!mem::Read<uintptr_t>(obj, vt) || vt < mi.base || vt >= mi.base + mi.size) return false;
+    uintptr_t col = 0;
+    uint32_t tdRva = 0;
+    if (!mem::Read<uintptr_t>(vt - 8, col) || col < 0x10000) return false;
+    if (!mem::Read<uint32_t>(col + 0x0C, tdRva)) return false;
+    size_t n = 0;
+    for (; n + 1 < cap; ++n) {
+        char ch = 0;
+        if (!mem::Read<char>(mi.base + tdRva + 0x10 + n, ch) || ch == 0) break;
+        out[n] = ch;
+    }
+    out[n] = '\0';
+    return n > 0;
+}
 
 void __cdecl GuidanceDetour(void* self, float dt) {
     void* tramp = g_trampoline;
@@ -262,46 +282,21 @@ bool Patcher::Start(const Config& cfg, const std::wstring& gameDir) {
     }
 
     if (cfg_.runtime.guidanceOverride && !cfg_.runtime.probe && !cfg_.runtime.hwWatch) {
-        // Primary path: hook the shared steering integrator and apply PN. This is the
-        // fully reverse-engineered route (docs/ARCHITECTURE.md), no calibration.
         if (!cfg_.runtime.hookRva && cfg_.runtime.hookSignature.empty()) {
-            // acz.exe is SteamStub-wrapped: our DLL is already resident while the
-            // imports are resolved, i.e. BEFORE the stub decrypts .text. Installing
-            // the hook now would either fail the byte check or patch ciphertext, so
-            // it is deferred to Tick(), which retries until the real bytes appear.
-            const FieldSet* fs = cfg_.Resolve(Side::Player, "msl");
-            pendingHook_ = true;
-            lastHookTry_ = 0.0;
-            hookTries_ = 0;
-            L().Info("PN 准备就绪，等待 .text 解密后安装钩子（每 200 ms 重试，最多 60 s）"
-                     " / PN armed; waiting for the SteamStub-decrypted .text before hooking");
-            if (cfg_.runtime.dryRun) {
-                L().Info("DryRun=1：钩子装好后只记录不写 / dry-run: hook is read-only");
-            } else if (fs && fs->homingForesightAmount) {
-                const float lead = *fs->homingForesightAmount;
-                L().Info("HomingForesightAmount=%.2f（[player] msl%s）", lead,
-                         lead <= 0.001f ? " - rate-limited pure pursuit" : "");
+            // Unified closed-form Euler PN module (plain MSL FUN_14013ECA0 Option A +
+            // special weapons FUN_140090A60). Deferred to Tick() because SteamStub
+            // decrypts .text after DLL load.
+            if (msl_pn::Wanted(cfg_)) {
+                msl_pn::Configure(cfg_, mi.base);
             } else {
-                L().Warn("HomingForesightAmount 为空（[player] msl 留空），特武 PN 不会改写导弹轨迹。");
-                L().Warn("HomingForesightAmount is blank in [player] msl - special-weapon PN will not steer.");
+                L().Info("比例引导未启用（未给 msl 或特殊武器配置 HomingForesightAmount）"
+                         " / PN not armed (no HomingForesightAmount for any supported model)");
             }
         } else if (!InstallGuidanceHook()) {
             L().Warn("自定义 HookRva/HookSignature 未生效 / custom hook target not usable");
         }
     } else if (!cfg_.runtime.guidanceOverride) {
         L().Info("GuidanceOverride=0：不接管制导 / guidance override disabled");
-    }
-
-    // Plain-MSL proportional navigation (Run B result, docs/MSL_PN.md): a post-update
-    // hook on FUN_14013ECA0. Additive to the WeaponEx integrator hook above (the
-    // plain MSL never reaches 0x90510), and never armed in probe runs.
-    if (cfg_.runtime.guidanceOverride && !cfg_.runtime.probe && !cfg_.runtime.hwWatch) {
-        if (msl_pn::Wanted(cfg_)) {
-            msl_pn::Configure(cfg_, mi.base);
-        } else {
-            L().Info("普通 MSL 比例引导未启用（[player]/[enemy] 的 msl 没有 HomingForesightAmount）"
-                     " / plain-MSL PN not armed (no HomingForesightAmount for msl on either side)");
-        }
     }
     return true;
 }
@@ -876,7 +871,7 @@ void Patcher::OnDispatcherObserved(uintptr_t self, uintptr_t a2, uintptr_t a3, u
                 mem::Hex(a2).c_str(), mem::Hex(a3).c_str(), mem::Hex(a4).c_str());
     }
     char cls[96] = {};
-    IsMissileSlot(self + 0x80, cls, sizeof(cls));
+    ReadRttiClassName(self, cls, sizeof(cls));
     uint32_t mask = 0;
     mem::Read<uint32_t>(self + 0x5C, mask);
     static int logged = 0;
@@ -1657,15 +1652,9 @@ void Patcher::TearDownGuidance() {
     }
     hookInstalled_ = false;
     probeHookMode_ = false;
-    pnHooked_ = false;
     stats_.guidanceActive = false;
     if (!removedOk) return;
     ::InterlockedExchangePointer(&g_trampoline, nullptr);
-    ::InterlockedExchangePointer(&g_pnTrampoline, nullptr);
-    if (pnThunk_ != nullptr) {
-        ::VirtualFree(pnThunk_, 0, MEM_RELEASE);
-        pnThunk_ = nullptr;
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1906,18 +1895,6 @@ void Patcher::OnRingPushed(uintptr_t ring, uintptr_t idx, uintptr_t src, uintptr
     }
 }
 
-// ---------------------------------------------------------------------------
-// Proportional-navigation integrator hook (docs/ARCHITECTURE.md)
-//
-//   exe+0x90510 is the shared steering/integrator: rcx don't-care, rdx = MissileSlot*,
-//   xmm2/xmm3 + [rsp+0x28] tuning floats. It is the single place where a missile's
-//   velocity (slot+0x20..0x2C, metres/frame) is committed, so we let the game
-//   compute and apply it, then overwrite the velocity with the PN command.
-//
-//   A hand-built thunk preserves the original argument registers (including the
-//   5th stack argument that the relocated prologue spills), calls the trampoline,
-//   then calls our C handler with the slot pointer.
-// ---------------------------------------------------------------------------
 void* volatile g_dispTrampoline = nullptr;
 typedef void (*DispatcherFn)(void*, void*, void*, void*);
 
@@ -1929,611 +1906,6 @@ extern "C" void __cdecl AczDispatcherObserver(void* self, void* a2, void* a3, vo
                                         reinterpret_cast<uintptr_t>(a2),
                                         reinterpret_cast<uintptr_t>(a3),
                                         reinterpret_cast<uintptr_t>(a4));
-    }
-}
-
-extern "C" void __cdecl AczPnSlotHandler(void* slot, void* retSlot) {
-    if (!g_patcher || !slot) return;
-    uintptr_t caller = 0;
-    if (retSlot) mem::Read<uintptr_t>(reinterpret_cast<uintptr_t>(retSlot), caller);
-    g_patcher->OnMissileSlotUpdated(reinterpret_cast<uintptr_t>(slot), caller);
-}
-
-bool Patcher::InstallIntegratorHook(bool quiet) {
-    static const uintptr_t kIntegratorRva = 0x90510;
-    static const uint8_t kExpect[8] = {0x48, 0x8B, 0xC4, 0xC5, 0xFA, 0x11, 0x58, 0x20};
-    // Unique 12-byte form (the 8-byte one also matches 0x91DC0 and 0x1B4A20).
-    static const uint8_t kPat12[12] = {0x48, 0x8B, 0xC4, 0xC5, 0xFA, 0x11,
-                                       0x58, 0x20, 0xC5, 0xFA, 0x11, 0x50};
-
-    mem::ModuleInfo mi;
-    if (!mem::MainModule(mi)) return false;
-    uintptr_t target = mi.base + kIntegratorRva;
-
-    uint8_t pro[16] = {};
-    const bool readOk = mem::ReadBytes(target, pro, sizeof(pro));
-    const bool rvaOk = readOk && std::memcmp(pro, kExpect, sizeof(kExpect)) == 0;
-    if (!rvaOk) {
-        if (!quiet) {
-            std::string hex;
-            for (size_t i = 0; i < sizeof(pro); ++i) {
-                char b[4];
-                std::snprintf(b, sizeof(b), "%02X ", pro[i]);
-                hex += b;
-            }
-            L().Warn("PN: 积分器字节校验失败 / integrator bytes mismatch at %s (=exe+0x%llX): read=%s [%s]",
-                     mem::Hex(target).c_str(), static_cast<unsigned long long>(kIntegratorRva),
-                     readOk ? "ok" : "FAILED", hex.c_str());
-        }
-        // Fallback: locate the function by its unique 12-byte pattern anywhere in
-        // the module's executable sections (also survives a rebuild that shifts .text).
-        std::vector<uintptr_t> hits;
-        for (const auto& r : mem::ExecutableRegions(0x1000)) {
-            if (r.base < mi.base || r.base >= mi.base + mi.size) continue;
-            mem::ScanBytes(r, kPat12, "xxxxxxxxxxxx", sizeof(kPat12), hits, 8);
-            if (hits.size() >= 2) break;
-        }
-        if (hits.size() == 1) {
-            target = hits[0];
-            if (!quiet) {
-                L().Info("PN: 改用签名定位积分器 / located integrator by signature at %s (exe+0x%llX)",
-                         mem::Hex(target).c_str(),
-                         static_cast<unsigned long long>(target - mi.base));
-            }
-        } else {
-            if (!quiet) {
-                L().Warn("PN: 签名命中 %d 次，无法安全定位；本模组保持只读 / signature hits=%d, "
-                         "staying read-only",
-                         static_cast<int>(hits.size()), static_cast<int>(hits.size()));
-            }
-            return false;
-        }
-    } else if (!quiet) {
-        L().Info("PN: 积分器字节校验通过 / integrator bytes verified at exe+0x%llX",
-                 static_cast<unsigned long long>(kIntegratorRva));
-    }
-
-    auto* mem = static_cast<uint8_t*>(
-        ::VirtualAlloc(nullptr, 0x100, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-    if (!mem) return false;
-    uint8_t* p = mem;
-    auto emit = [&p](const uint8_t* b, size_t n) { std::memcpy(p, b, n); p += n; };
-    static const uint8_t kSub[] = {0x48, 0x83, 0xEC, 0x58};
-    static const uint8_t kSaveRdx[] = {0x48, 0x89, 0x54, 0x24, 0x30};
-    static const uint8_t kArg5In[] = {0xF3, 0x0F, 0x10, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00};
-    static const uint8_t kArg5Out[] = {0xF3, 0x0F, 0x11, 0x44, 0x24, 0x20};
-    static const uint8_t kMovRax[] = {0x48, 0xB8};
-    static const uint8_t kDerefCallRax[] = {0x48, 0x8B, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x02, 0xFF, 0xD0};
-    static const uint8_t kCallRax[] = {0xFF, 0xD0};
-    static const uint8_t kRestoreRcx[] = {0x48, 0x8B, 0x4C, 0x24, 0x30};
-    static const uint8_t kLeaRdx[] = {0x48, 0x8D, 0x54, 0x24, 0x58};
-    static const uint8_t kAdd[] = {0x48, 0x83, 0xC4, 0x58};
-    static const uint8_t kRet[] = {0xC3};
-
-    const uintptr_t trampSlotAddr = reinterpret_cast<uintptr_t>(&g_pnTrampoline);
-    const uintptr_t handlerAddr = reinterpret_cast<uintptr_t>(&AczPnSlotHandler);
-
-    emit(kSub, sizeof(kSub));
-    emit(kSaveRdx, sizeof(kSaveRdx));
-    emit(kArg5In, sizeof(kArg5In));
-    emit(kArg5Out, sizeof(kArg5Out));
-    emit(kMovRax, sizeof(kMovRax));
-    emit(reinterpret_cast<const uint8_t*>(&trampSlotAddr), sizeof(trampSlotAddr));
-    emit(kDerefCallRax, sizeof(kDerefCallRax));
-    emit(kRestoreRcx, sizeof(kRestoreRcx));
-    emit(kLeaRdx, sizeof(kLeaRdx));
-    emit(kMovRax, sizeof(kMovRax));
-    emit(reinterpret_cast<const uint8_t*>(&handlerAddr), sizeof(handlerAddr));
-    emit(kCallRax, sizeof(kCallRax));
-    emit(kAdd, sizeof(kAdd));
-    emit(kRet, sizeof(kRet));
-
-    ::FlushInstructionCache(::GetCurrentProcess(), mem, 0x100);
-    DWORD ro = 0;
-    ::VirtualProtect(mem, 0x100, PAGE_EXECUTE_READ, &ro);
-
-    hook::InstallResult ir;
-    std::string why;
-    if (!hook::Install(reinterpret_cast<void*>(target), mem,
-                       const_cast<void**>(&g_pnTrampoline), ir, &why)) {
-        L().Warn("PN 钩子安装失败 / PN hook install failed: %s", why.c_str());
-        ::VirtualFree(mem, 0, MEM_RELEASE);
-        return false;
-    }
-
-    pnThunk_ = mem;
-    pnHooked_ = true;
-    hookInstalled_ = true;
-    hookTarget_ = reinterpret_cast<void*>(target);
-    hookResult_ = ir;
-    stats_.guidanceActive = true;
-    stats_.guidanceDetail = "integrator hooked";
-    L().Info("PN 积分器钩子已安装 / PN integrator hooked at exe+0x%llX (stole %d bytes, thunk %s)",
-             static_cast<unsigned long long>(kIntegratorRva), static_cast<int>(ir.stolenBytes),
-             mem::Hex(reinterpret_cast<uintptr_t>(mem)).c_str());
-    return true;
-}
-
-void Patcher::PublishPnEvent(long kind, long long a, long long b, float f0, float f1, float f2,
-                             const char* text) {
-    for (int i = 0; i < kPnEventSlots; ++i) {
-        PnEvent& ev = pnEvents_[i];
-        if (::InterlockedCompareExchange(&ev.ready, 2, 0) == 0) {
-            ev.kind = kind;
-            ev.a = a;
-            ev.b = b;
-            ev.f0 = FloatToBits(f0);
-            ev.f1 = FloatToBits(f1);
-            ev.f2 = FloatToBits(f2);
-            if (text != nullptr) {
-                std::strncpy(ev.text, text, sizeof(ev.text) - 1);
-                ev.text[sizeof(ev.text) - 1] = '\0';
-            } else {
-                ev.text[0] = '\0';
-            }
-            ::InterlockedExchange(&ev.ready, 1);
-            return;
-        }
-    }
-}
-
-// Runs once per live missile per frame, allocation-free and log-free.
-// Every slot must prove that it sits inside a weapon controller's 16-entry missile
-// array: ctrl = slot - (0x80 + i*0x68), with RTTI class looking like a weapon
-// controller AND live mask (+0x5C) bit `i` set. Positive cache hits STILL re-verify
-// ctrl vtable + live mask to prevent stale heap reuse corruption.
-bool Patcher::IsMissileSlot(uintptr_t slot, char* className, size_t classNameCap) {
-    if (className && classNameCap > 0) className[0] = '\0';
-    if (!slot) return false;
-
-    const uint32_t clk = ++classCacheClock_;
-    SlotClassEntry* freeEntry = nullptr;
-    SlotClassEntry* lruEntry = nullptr;
-    for (int idx = 0; idx < kSlotClassCacheCap; ++idx) {
-        SlotClassEntry& e = slotClassCache_[idx];
-        if (e.valid && e.slot == slot) {
-            if (e.isMissile) {
-                uintptr_t vt = 0;
-                uint32_t mask = 0;
-                if (mem::Read<uintptr_t>(e.ctrl, vt) && vt == e.vtable &&
-                    mem::Read<uint32_t>(e.ctrl + 0x5C, mask) &&
-                    (mask & (1u << e.slotIdx)) != 0) {
-                    e.lastUse = clk;
-                    return true;
-                }
-                e.valid = false;  // heap reused or slot deactivated: re-verify below
-                freeEntry = &e;
-                break;
-            }
-            if (static_cast<int32_t>(clk - e.negUntil) < 0) {
-                e.lastUse = clk;
-                return false;
-            }
-            e.valid = false;
-            freeEntry = &e;
-            break;
-        }
-        if (!e.valid) {
-            if (!freeEntry) freeEntry = &e;
-        } else if (!lruEntry || e.lastUse < lruEntry->lastUse) {
-            lruEntry = &e;
-        }
-    }
-
-    static uintptr_t s_exeBase = 0;
-    static size_t s_exeSize = 0;
-    if (s_exeBase == 0) {
-        mem::ModuleInfo mi;
-        if (!mem::MainModule(mi)) return false;
-        s_exeBase = mi.base;
-        s_exeSize = mi.size;
-    }
-
-    bool isMissile = false;
-    uintptr_t foundCtrl = 0;
-    uintptr_t foundVt = 0;
-    int foundIdx = -1;
-    char foundName[96] = {};
-    for (int i = 0; i < 16 && !isMissile; ++i) {
-        const uintptr_t off = 0x80 + static_cast<uintptr_t>(i) * 0x68;
-        if (slot < off) continue;
-        const uintptr_t ctrl = slot - off;
-        uintptr_t vt = 0;
-        if (!mem::Read<uintptr_t>(ctrl, vt)) continue;
-        if (vt < s_exeBase || vt >= s_exeBase + s_exeSize) continue;
-        uintptr_t col = 0;
-        uint32_t tdRva = 0;
-        if (!mem::Read<uintptr_t>(vt - 8, col) || !col) continue;
-        if (!mem::Read<uint32_t>(col + 0x0C, tdRva)) continue;
-        char name[96] = {};
-        int nLen = 0;
-        for (int c = 0; c < 95; ++c) {
-            char ch = 0;
-            if (!mem::Read<char>(s_exeBase + tdRva + 0x10 + c, ch) || ch == 0) break;
-            name[nLen++] = ch;
-        }
-        name[nLen] = '\0';
-        if (std::strstr(name, "Weapon") != nullptr && std::strstr(name, "Ctrl") != nullptr) {
-            uint32_t mask = 0;
-            if (mem::Read<uint32_t>(ctrl + 0x5C, mask) && (mask & (1u << i)) != 0) {
-                isMissile = true;
-                foundCtrl = ctrl;
-                foundVt = vt;
-                foundIdx = i;
-                std::strncpy(foundName, name, sizeof(foundName) - 1);
-            }
-        }
-    }
-
-    SlotClassEntry* dst = freeEntry ? freeEntry : lruEntry;
-    if (dst != nullptr) {
-        dst->slot = slot;
-        dst->ctrl = foundCtrl;
-        dst->vtable = foundVt;
-        dst->slotIdx = foundIdx;
-        dst->lastUse = clk;
-        dst->negUntil = clk + 60u;
-        dst->isMissile = isMissile;
-        dst->valid = true;
-    }
-    if (isMissile && className && classNameCap > 0) {
-        std::strncpy(className, foundName, classNameCap - 1);
-        className[classNameCap - 1] = '\0';
-    }
-    return isMissile;
-}
-
-void Patcher::OnMissileSlotUpdated(uintptr_t slot, uintptr_t caller) {
-    if (!cfg_.runtime.guidanceOverride || !slot) return;
-    ::InterlockedIncrement64(&pnIntegratorCalls_);
-
-    if (caller) {
-        CallerInfo* info = nullptr;
-        for (int i = 0; i < kCallerSlots; ++i) {
-            if (static_cast<uintptr_t>(callersSeen_[i].caller) == caller) {
-                info = &callersSeen_[i];
-                break;
-            }
-        }
-        if (info != nullptr) {
-            ::InterlockedIncrement64(&info->count);
-        } else {
-            for (int i = 0; i < kCallerSlots; ++i) {
-                if (::InterlockedCompareExchange64(&callersSeen_[i].caller,
-                                                   static_cast<long long>(caller), 0) == 0) {
-                    info = &callersSeen_[i];
-                    ::InterlockedIncrement(&callerCount_);
-                    info->firstSlot = static_cast<long long>(slot);
-                    info->count = 1;
-                    long mask = 0;
-                    for (int k = 0; k < 28; ++k) {
-                        float fv = 0.f;
-                        if (mem::ReadFloat(slot + static_cast<uintptr_t>(k) * 4, fv)) {
-                            info->dumpBits[k] = FloatToBits(fv);
-                            mask |= (1l << k);
-                        }
-                    }
-                    info->dumpOkMask = mask;
-                    ::InterlockedExchange(&info->ready, 1);
-                    break;
-                }
-            }
-        }
-    }
-
-    char cls[96] = {};
-    if (!IsMissileSlot(slot, cls, sizeof(cls))) {
-        const long nm = ::InterlockedIncrement(&pnNonMissile_);
-        if (nm <= 3) {
-            PublishPnEvent(2, static_cast<long long>(slot), static_cast<long long>(caller),
-                           0.f, 0.f, 0.f, nullptr);
-        }
-        return;
-    }
-    if (cls[0] != '\0') {
-        PublishPnEvent(1, static_cast<long long>(slot), static_cast<long long>(caller),
-                       0.f, 0.f, 0.f, cls);
-    }
-
-    uint8_t validObj = 0, validPart = 0;
-    if (!mem::Read<uint8_t>(slot + 0x52, validObj) ||
-        !mem::Read<uint8_t>(slot + 0x53, validPart)) {
-        return;
-    }
-    if (validObj == 0xFF || validPart == 0xFF) {
-        ::InterlockedIncrement64(&pnSkipped_);
-        return;
-    }
-
-    Vec3 pos, velFrame, aim;
-    if (!mem::ReadVec3(slot + 0x00, pos) || !mem::ReadVec3(slot + 0x20, velFrame) ||
-        !mem::ReadVec3(slot + 0x30, aim)) {
-        return;
-    }
-    if (!mem::IsFinite(pos) || !mem::IsFinite(velFrame) || !mem::IsFinite(aim)) return;
-    const float speedFrame = Length(velFrame);
-    if (!(speedFrame > 0.02f && speedFrame < 400.f)) {
-        ::InterlockedIncrement64(&pnSkipped_);
-        return;
-    }
-    const float range = Length(aim - pos);
-    if (!(range > 10.f && range < 150000.f)) return;
-
-    float age = 0.f;
-    mem::Read<float>(slot + 0x54, age);
-    const uint32_t hClk = ++historyClock_;
-
-    SlotHistory* hist = nullptr;
-    SlotHistory* freeHist = nullptr;
-    SlotHistory* lruHist = nullptr;
-    for (int i = 0; i < kSlotHistoryCap; ++i) {
-        SlotHistory& h = slotHistory_[i];
-        if (h.valid && h.slot == slot) {
-            hist = &h;
-            break;
-        }
-        if (!h.valid) {
-            if (!freeHist) freeHist = &h;
-        } else if (!lruHist || h.lastUse < lruHist->lastUse) {
-            lruHist = &h;
-        }
-    }
-
-    Vec3 velDir;
-    const bool velDirOk = Normalize(velFrame, velDir);
-    if (hist == nullptr) {
-        SlotHistory* dst = freeHist ? freeHist : lruHist;
-        if (dst != nullptr) {
-            *dst = SlotHistory();
-            dst->slot = slot;
-            dst->aim = aim;
-            dst->age = age;
-            dst->dtLast = 1.f / 60.f;
-            dst->lastUse = hClk;
-            dst->tgtObj = validObj;
-            dst->tgtPart = validPart;
-            if (velDirOk) {
-                dst->prevDir = velDir;
-                dst->prevDirValid = true;
-            }
-            dst->valid = true;
-            ::InterlockedIncrement(&pnSlotsSeen_);
-            ::InterlockedIncrement(&pnLaunches_);
-        }
-        return;
-    }
-
-    hist->lastUse = hClk;
-    const float ageDelta = age - hist->age;
-    bool newLaunch = false;
-    bool newFrame = false;
-    float dt = hist->dtLast;
-    if (ageDelta < -0.001f) {
-        newLaunch = true;
-        ::InterlockedIncrement(&pnLaunches_);
-        hist->age = age;
-        hist->aim = aim;
-        hist->tgtVel = Vec3();
-        hist->velSmoothValid = false;
-        hist->prevDirValid = false;
-        hist->tgtObj = validObj;
-        hist->tgtPart = validPart;
-    } else if (ageDelta > 0.0005f && ageDelta < 0.25f) {
-        newFrame = true;
-        dt = ageDelta;
-        hist->dtLast = ageDelta;
-        hist->age = age;
-        if (validObj != hist->tgtObj || validPart != hist->tgtPart) {
-            hist->aim = aim;
-            hist->tgtVel = Vec3();
-            hist->velSmoothValid = false;
-            hist->tgtObj = validObj;
-            hist->tgtPart = validPart;
-        } else {
-            const float maxStep = 1200.f * 5.12f * dt;
-            Vec3 cleanStep;
-            if (msl_steer::SanitizeTargetStep(aim - hist->aim, maxStep, cleanStep)) {
-                const Vec3 rawVel = cleanStep * (1.f / dt);
-                hist->tgtVel =
-                    hist->velSmoothValid ? (hist->tgtVel * 0.6f + rawVel * 0.4f) : rawVel;
-                hist->velSmoothValid = true;
-            } else {
-                hist->tgtVel = Vec3();
-                hist->velSmoothValid = false;
-            }
-            hist->aim = aim;
-        }
-    } else if (validObj != hist->tgtObj || validPart != hist->tgtPart) {
-        hist->aim = aim;
-        hist->tgtVel = Vec3();
-        hist->velSmoothValid = false;
-        hist->tgtObj = validObj;
-        hist->tgtPart = validPart;
-    }
-
-    // The engine does not tell us which weapon a slot belongs to, so all homing
-    // missiles are driven from the [player] msl block. Explicit 0 = rate-limited pursuit.
-    const FieldSet* fs = cfg_.Resolve(Side::Player, "msl");
-    if (!fs || !fs->homingForesightAmount) return;
-
-    GuidanceParams p;
-    p.homingForesightAmount = *fs->homingForesightAmount;
-    p.maxRotationAngleDegPerSec = (fs->maxRotationAngle) ? *fs->maxRotationAngle : 180.f;
-    p.maxHomingAngleDeg = (fs->maxHomingAngle) ? *fs->maxHomingAngle : 90.f;
-
-    GuidanceInput in;
-    in.missilePos = pos;
-    if (!newLaunch && newFrame && hist->prevDirValid && velDirOk &&
-        Dot(hist->prevDir, velDir) > 0.5f) {
-        in.missileVel = hist->prevDir * (speedFrame / dt);
-    } else {
-        in.missileVel = velFrame * (1.f / dt);
-    }
-    in.targetPos = aim;
-    in.targetVel = hist->tgtVel;
-    in.dt = dt;
-    const GuidanceResult r = ComputeGuidance(in, p);
-    if (!r.valid || !r.inFov || r.timeToGo > 19.5f) {
-        ::InterlockedIncrement64(&pnSkipped_);
-        if (velDirOk) {
-            hist->prevDir = velDir;
-            hist->prevDirValid = true;
-        }
-        if (r.timeToGo > 19.5f) {
-            const long bg = ::InterlockedIncrement(&pnBadGeometry_);
-            if (bg <= 3) {
-                PublishPnEvent(3, 0, 0, range, r.timeToGo, speedFrame / dt, nullptr);
-            }
-        }
-        return;
-    }
-
-    const Vec3 newVel = r.desiredDir * speedFrame;
-    if (!mem::IsFinite(newVel)) return;
-    const long long frameIdx = ::InterlockedIncrement64(&pnFrames_);
-    ::InterlockedExchange(&pnLastRangeBits_, FloatToBits(range));
-    ::InterlockedExchange(&pnLastSpeedBits_, FloatToBits(speedFrame / dt));
-    ::InterlockedExchange(&pnLastDtBits_, FloatToBits(dt));
-
-    auto publishDetail = [&](long isDryRun) {
-        if (frameIdx > 20 && (frameIdx % 300) != 0) return;
-        for (int i = 0; i < kPnDetailSlots; ++i) {
-            PnLogDetail& d = pnDetails_[i];
-            if (::InterlockedCompareExchange(&d.ready, 2, 0) == 0) {
-                d.frameNum = frameIdx;
-                d.dryRun = isDryRun;
-                d.rangeBits = FloatToBits(range);
-                d.losDegBits = FloatToBits(r.losAngleDeg);
-                d.turnDegBits = FloatToBits(r.turnDeg);
-                d.speedMsBits = FloatToBits(speedFrame / dt);
-                d.tGoBits = FloatToBits(r.timeToGo);
-                ::InterlockedExchange(&d.ready, 1);
-                break;
-            }
-        }
-    };
-
-    if (cfg_.runtime.dryRun) {
-        ::InterlockedIncrement64(&pnApplied_);
-        if (velDirOk) {
-            hist->prevDir = velDir;
-            hist->prevDirValid = true;
-        }
-        publishDetail(1);
-        return;
-    }
-    if (mem::WriteVec3(slot + 0x20, newVel)) {
-        const float zero = 0.f;
-        mem::Write<float>(slot + 0x2C, zero);
-        ::InterlockedIncrement64(&pnApplied_);
-        hist->prevDir = r.desiredDir;
-        hist->prevDirValid = true;
-        publishDetail(0);
-    } else {
-        ::InterlockedIncrement64(&pnSkipped_);
-        if (velDirOk) {
-            hist->prevDir = velDir;
-            hist->prevDirValid = true;
-        }
-    }
-}
-
-void Patcher::DrainPnLogs(double now) {
-    mem::ModuleInfo mi;
-    const bool haveMi = mem::MainModule(mi);
-
-    for (int i = 0; i < kCallerSlots; ++i) {
-        CallerInfo& ci = callersSeen_[i];
-        if (ci.ready != 1 || ci.logged != 0) continue;
-        ci.logged = 1;
-        const uintptr_t caller = static_cast<uintptr_t>(ci.caller);
-        const uintptr_t slot = static_cast<uintptr_t>(ci.firstSlot);
-        const bool inExe = haveMi && caller >= mi.base && caller < mi.base + mi.size;
-        L().Debug("PN: 新的积分器调用点 / new integrator call site %s (caller %s%s)",
-                  inExe ? "exe" : "other", mem::Hex(caller).c_str(),
-                  inExe ? "" : " <outside main module>");
-        if (inExe) {
-            L().Debug("PN:   caller RVA = exe+0x%llX",
-                      static_cast<unsigned long long>(caller - mi.base));
-        }
-        L().Debug("PN:   object dump %s:", mem::Hex(slot).c_str());
-        for (int row = 0; row < 7; ++row) {
-            const int baseIdx = row * 4;
-            bool ok = true;
-            float f[4] = {};
-            for (int c = 0; c < 4; ++c) {
-                if ((ci.dumpOkMask & (1l << (baseIdx + c))) == 0) {
-                    ok = false;
-                    break;
-                }
-                f[c] = BitsToFloat(ci.dumpBits[baseIdx + c]);
-            }
-            if (!ok) continue;
-            L().Debug("      +0x%02X: %12.4f %12.4f %12.4f %12.4f", row * 0x10,
-                      static_cast<double>(f[0]), static_cast<double>(f[1]),
-                      static_cast<double>(f[2]), static_cast<double>(f[3]));
-        }
-    }
-
-    for (int i = 0; i < kPnEventSlots; ++i) {
-        PnEvent& ev = pnEvents_[i];
-        if (ev.ready != 1) continue;
-        if (ev.kind == 1) {
-            const uintptr_t caller = static_cast<uintptr_t>(ev.b);
-            const uintptr_t rva =
-                (haveMi && caller >= mi.base && caller < mi.base + mi.size) ? (caller - mi.base)
-                                                                             : caller;
-            L().Debug("PN: 识别到导弹槽 / missile slot %s class=%s caller=exe+0x%llX",
-                      mem::Hex(static_cast<uintptr_t>(ev.a)).c_str(), ev.text,
-                      static_cast<unsigned long long>(rva));
-        } else if (ev.kind == 2) {
-            L().Debug("PN: 跳过非导弹对象 %s (caller %s) - 不是武器控制器槽位 / not a missile slot",
-                      mem::Hex(static_cast<uintptr_t>(ev.a)).c_str(),
-                      mem::Hex(static_cast<uintptr_t>(ev.b)).c_str());
-        } else if (ev.kind == 3) {
-            L().Debug("PN: 跳过几何不可靠的帧 / skipping unreliable geometry "
-                      "(range=%.0f tGo=%.2f s speed=%.0f)",
-                      static_cast<double>(BitsToFloat(ev.f0)),
-                      static_cast<double>(BitsToFloat(ev.f1)),
-                      static_cast<double>(BitsToFloat(ev.f2)));
-        }
-        ::InterlockedExchange(&ev.ready, 0);
-    }
-
-    for (int i = 0; i < kPnDetailSlots; ++i) {
-        PnLogDetail& d = pnDetails_[i];
-        if (d.ready != 1) continue;
-        L().Debug("PN %s: frames=%lld range=%.0f los=%.1f deg turn=%.2f deg speed=%.0f tGo=%.2f",
-                  d.dryRun ? "dry-run" : "applied", d.frameNum,
-                  static_cast<double>(BitsToFloat(d.rangeBits)),
-                  static_cast<double>(BitsToFloat(d.losDegBits)),
-                  static_cast<double>(BitsToFloat(d.turnDegBits)),
-                  static_cast<double>(BitsToFloat(d.speedMsBits)),
-                  static_cast<double>(BitsToFloat(d.tGoBits)));
-        ::InterlockedExchange(&d.ready, 0);
-    }
-
-    const long long frames = pnFrames_;
-    if (frames > 0 && frames != lastReportedPnFrames_ && (now - lastPnSummary_) > 20.0) {
-        lastPnSummary_ = now;
-        lastReportedPnFrames_ = frames;
-        L().Key("PN 运行统计 / PN stats: frames=%lld launches=%ld slots=%ld callers=%ld "
-                "nonMissile=%ld lastRange=%.0f lastSpeed=%.0f frame=%.2f ms %s",
-                frames, pnLaunches_, pnSlotsSeen_, callerCount_, pnNonMissile_,
-                static_cast<double>(BitsToFloat(pnLastRangeBits_)),
-                static_cast<double>(BitsToFloat(pnLastSpeedBits_)),
-                static_cast<double>(BitsToFloat(pnLastDtBits_)) * 1000.0,
-                cfg_.runtime.dryRun ? "(dry-run)" : "(writing)");
-    }
-    if ((now - lastHeartbeat_) > 30.0) {
-        lastHeartbeat_ = now;
-        L().Key("PN 心跳 / heartbeat: integratorCalls=%lld frames=%lld launches=%ld "
-                "callers=%ld nonMissile=%ld badGeometry=%ld applied=%lld %s",
-                pnIntegratorCalls_, frames, pnLaunches_, callerCount_, pnNonMissile_,
-                pnBadGeometry_, pnApplied_,
-                pnIntegratorCalls_ == 0
-                    ? "(no homing missile has flown yet - or the hook is not reached)"
-                    : "(alive)");
     }
 }
 
@@ -2712,81 +2084,17 @@ void Patcher::Tick() {
     // running even though the static-parameter path is off in probe runs.
     probe_.Tick();
     watch_.Tick();   // Run B hardware read-watch (no-op unless HwWatch = 1)
-    msl_pn::Tick();  // plain-MSL PN hook install + summaries (no-op unless armed)
+    msl_pn::Tick();  // unified Euler PN (FUN_14013ECA0 Option A + FUN_140090A60)
+    if (!hookInstalled_) {
+        stats_.guidanceActive = msl_pn::AnyHooked();
+        stats_.guidanceApplied = msl_pn::AppliedCount();
+        stats_.guidanceSkipped = msl_pn::SkippedCount();
+    }
 
     if (poolProbeActive_) ProbeProjectilePool();
     if (ringProbeActive_) ProbeRingSample();
     TickPageGuard();
     RingSurveyTick(now);
-
-    // Deferred hook installation: retry until SteamStub has decrypted .text (the
-    // real bytes appear) or give up after 60 s.
-    if (pendingHook_) {
-        if ((now - lastHookTry_) > 0.2) {
-            lastHookTry_ = now;
-            ++hookTries_;
-            const bool ok = InstallIntegratorHook(/*quiet=*/true);
-            if (ok) {
-                pendingHook_ = false;
-                stats_.guidanceActive = true;
-                L().Info("比例引导已接管 / proportional navigation active%s",
-                         cfg_.runtime.dryRun ? " (DryRun: logging only)" : "");
-            } else if (hookTries_ >= 300) {  // 300 * 200 ms = 60 s
-                pendingHook_ = false;
-                L().Warn("PN: 60 s 内未等到解密后的 .text（或字节不匹配），放弃挂钩，保持只读。");
-                L().Warn("PN: .text did not become verifiable within 60 s; staying read-only.");
-                // One loud, diagnostic attempt so the log records what we saw.
-                InstallIntegratorHook(/*quiet=*/false);
-            } else if (hookTries_ == 1) {
-                L().Key("PN: 首次尝试挂钩时 .text 尚未就绪，继续每 200 ms 重试（这是正常的）");
-            }
-        }
-    }
-
-    // Watchdog + activity heartbeat + log drain for the integrator hook
-    if (pnHooked_) {
-        DrainPnLogs(now);
-        stats_.guidanceApplied = pnApplied_;
-        stats_.guidanceSkipped = pnSkipped_;
-        if ((now - lastHookCheck_) > 10.0) {
-            lastHookCheck_ = now;
-            uint8_t head[8] = {};
-            const bool readable =
-                mem::ReadBytes(reinterpret_cast<uintptr_t>(hookTarget_), head, sizeof(head));
-            static const uint8_t kOrig[8] = {0x48, 0x8B, 0xC4, 0xC5, 0xFA, 0x11, 0x58, 0x20};
-            // Our patch is either a 5-byte E9 (rel32) or a 14-byte "jmp [rip+0]"
-            // (FF 25 ...) followed by the absolute target; both are ours.
-            const bool isOurs = readable && (head[0] == 0xE9 || (head[0] == 0xFF && head[1] == 0x25));
-            const bool isOriginal = readable && std::memcmp(head, kOrig, sizeof(kOrig)) == 0;
-            if (!isOurs && isOriginal && hookReinstalls_ < 3) {
-                ++hookReinstalls_;
-                L().Warn("PN: 钩子字节被还原（游戏改回了原始代码），重新安装 / hook bytes restored, "
-                         "reinstalling (attempt %d)",
-                         hookReinstalls_);
-                if (hookTarget_) {
-                    hook::Remove(hookTarget_, hookResult_);
-                    hookTarget_ = nullptr;
-                }
-                ::InterlockedExchangePointer(&g_pnTrampoline, nullptr);
-                if (pnThunk_) {
-                    ::VirtualFree(pnThunk_, 0, MEM_RELEASE);
-                    pnThunk_ = nullptr;
-                }
-                pnHooked_ = false;
-                hookInstalled_ = false;
-                const bool ok = InstallIntegratorHook(/*quiet=*/true);
-                L().Warn(ok ? "PN: 钩子已重新安装 / hook reinstalled"
-                            : "PN: 重新安装失败 / reinstall failed");
-            } else if (!isOurs && !isOriginal && (now - lastHookAnomaly_) > 60.0) {
-                // Reading code bytes inside a Steam-DRM process can transiently show
-                // something unexpected; do not spam, do not thrash the hook. The
-                // heartbeat below is the authority on whether it still works.
-                lastHookAnomaly_ = now;
-                L().Key("PN: 看门狗读到异常字节 %02X %02X %02X %02X（心跳为准，不重装）",
-                        head[0], head[1], head[2], head[3]);
-            }
-        }
-    }
 
     // The static-parameter path is off unless [vanilla] is configured; in that case
     // there is nothing to rediscover and the game stays untouched (no heavy scans).
